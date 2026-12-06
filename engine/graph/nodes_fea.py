@@ -705,6 +705,7 @@ def _nothing_left(state):
 
 
 BAR_COVER = 1.0   # mm: in walls, a bar's outer face lies this far (and the edge's size) outside the design space's
+BAR_ENDS_STAY = True   # a member laid in its plane keeps its ends in a boss or Keep there, bending to them
 BAR_FILLET = 0.4  # x a bar's width: its fillets' radius where it joins others, when that is more than Fillet
 BAR_FILLET_MOST = 10.0   # mm: ... and at most (the bosses' field is worked out that far past them)
 BAR_FLAT = 0.94   # the cosine within which a member's pieces' normals are one (20 degrees)
@@ -715,6 +716,7 @@ BAR_KNOT_NEAR = 0.8    # x a bar's larger side: members' ends this near each oth
 BAR_KNOT_REACH = 1.5   # x the larger side: the planes are blended in space this far from such a joint, fading to twice
 BAR_LOFT = True   # a free part's joints are lofts: every bar cut short and lofted into each bar it meets (`bars.lofts`)
 BAR_FILL = True   # a lofted joint's dimples and creases are filled (`bars.fills`) ...
+BAR_CURVES = True # ... and its bars that follow their members are smooth curves (`bars.member_curves`), not straight pieces
 BAR_PATCH = False # ... or rather its surface fitted again where its lofts overlap (`bars.patches`, as Rhino's Patch; off until the user chooses: FINDINGS "Patched joints")
 BAR_BY_JOINTS = False  # (an experiment, off: a free part's bars laid by their joints' planes; FINDINGS "Bars laid by their joints")
 BAR_JOINT_LOOK = 2.5   # x a bar's side: the way a member leaves a joint is read this far along it
@@ -725,9 +727,49 @@ BAR_TURN = (0.15, 0.4)     # of a member's length: where it turns from one joint
 BAR_LIFT = 0.35   # x a bar's width: a member's line that leaves its plane by less than this is laid in it
 BAR_PAST = 0.3   # mm: ... and its inner face this far past the hollow's, which cuts it (short of it by a hair, a slot
                   # between the two was left under Keep; in one plane with it, an edged cut made stripes)
+PICOGK_SIDE = 16  # Joints PicoGK: the thinnest bar's smaller side is this many of PicoGK's voxels (bolted bracket 0.26 mm) ...
+PICOGK_VOXEL = (0.1, 1.0)    # mm: ... at least and at most
+PICOGK_TOLERANCE = 0.04      # x the voxel: PicoGK's mesh is reduced within this (`meshing.reduce`)
+PICOGK_VERSION = 2           # (in the key of the meshes kept on the SSD: raise it when they change)
 
 
-def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shape, mirror=(), follow=True):
+def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, edge):
+    """Joints PicoGK: the bars as straight-sided tubes and a convex node per joint (`B.square_tubes`), made voxels by
+    PicoGK, joined and every inside corner rounded by `radius` mm (a closing, `picogk.closed_mesh`), as the distance
+    to that mesh (exact `FILLET_SIZE` x the radius + `edge` + 1 mm out, as far as the bosses' blend and the edges
+    read it). The mesh is kept on the SSD by what it is made of."""
+    import hashlib
+    import trimesh
+    from .. import meshing, picogk
+    from ..fea import bars as B
+    side = float(min(np.min(np.minimum(width, width_b)), np.min(thick)))
+    voxel = float(np.clip(side / PICOGK_SIDE, *PICOGK_VOXEL))
+    digest = hashlib.sha1(repr((PICOGK_VERSION, B.VERSION, B.NODE_OUT, B.TUBE_TURN, picogk.VERSION, voxel, float(radius),
+                                PICOGK_TOLERANCE, [sorted(j) for j in joints])).encode())
+    for array in (a, b, normal, width, width_b, thick, member):
+        digest.update(np.ascontiguousarray(array, dtype=np.float64).tobytes())
+    key = ("picogk bars", digest.hexdigest())
+    store = ARRAY_CACHE.disk
+    vertices, triangles = store.load((*key, "vertices")), store.load((*key, "triangles"))
+    if vertices is None or triangles is None:
+        meshes = B.square_tubes(a, b, normal, width, width_b, thick, member, joints)
+        report_progress(0, 2, f"PicoGK: joining {len(meshes)} bars and joints")
+        try:
+            vertices, triangles = picogk.closed_mesh(meshes, voxel, float(radius), cancel=check_cancel)
+        except picogk.Missing as err:
+            raise GraphError(f"Joints PicoGK: {err}") from err
+        except RuntimeError as err:
+            raise GraphError(f"Joints PicoGK: {err}") from err
+        report_progress(1, 2, f"PicoGK: reducing its {len(triangles):,} triangles")
+        vertices, triangles = meshing.reduce(vertices, triangles, PICOGK_TOLERANCE * voxel, check=check_cancel)
+        store.save((*key, "vertices"), np.asarray(vertices, dtype=np.float64))
+        store.save((*key, "triangles"), np.asarray(triangles, dtype=np.int64))
+    mesh = trimesh.Trimesh(np.asarray(vertices), np.asarray(triangles), process=False)
+    return F.body_from_mesh(mesh, FILLET_SIZE * float(radius) + float(edge) + 1.0)
+
+
+def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shape, mirror=(), follow=True,
+          joints="lofted"):
     """Members as bars (`fea.bars`): the smoothed members `made` (`T.density_field`) traced into straight bars
     and drawn again: (the body, a note's numbers), or (None, why not): "none" when there is no member to
     trace, "loose" when the bars leave the part in more pieces than the members did (plates, which have no
@@ -741,7 +783,9 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
     note's numbers say which: `about.fillet`, the middle one, is the radius the bosses and Keep are joined
     with). In walls the bars
     are thicker than the walls, so that the design space and the hollow cut their two faces. `mirror`: (axis,
-    mm) of Symmetry's planes: the bars are made mirror images across them (`bars.mirrored`)."""
+    mm) of Symmetry's planes: the bars are made mirror images across them (`bars.mirrored`). `joints`: "lofted"
+    (a free part's joints lofts, `bars.lofts`; in walls blends in the wall's plane) or "PicoGK" (straight-sided
+    bars and a convex node per joint, every inside corner rounded by the middle fillet, `_picogk_bars`)."""
     from ..fea import bars as B
     values = made.values[::2, ::2, ::2]
     voxel = 2.0 * float(made.voxel)
@@ -837,8 +881,19 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
             # ... and in one plane: a joint that lies inside a boss lies at the boss's depth, not the member's
             deep = np.concatenate([a[of] @ ways, b[of] @ ways])
             level = float(np.median(deep))
-            a[of] += (level - a[of] @ ways)[:, None] * ways
-            b[of] += (level - b[of] @ ways)[:, None] * ways
+            points = np.concatenate([a[of[:1]], b[of]])
+            shift = level - points @ ways
+            if BAR_ENDS_STAY and walls <= 0 and len(of) > 1 and np.allclose(b[of[:-1]], a[of[1:]], atol=1e-6):
+                # An end in a boss or Keep stays there, and the member bends to it over its last BEND x its width.
+                # Laid in its plane whole, a bar running up beside a ring (the bolted bracket's, its plane outside
+                # the ring) had its end pulled 7 mm out of the ring, and its flat end stood beside it as a corner
+                run = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+                near = B.BEND * float(np.median(np.concatenate([net.width_a[of], net.width_b[of]])))
+                for end, gone in ((0, run), (-1, run[-1] - run)):
+                    if float(at(depth, points[end][None])[0]) < 0:
+                        shift = shift * (1.0 - np.clip(1.0 - gone / near, 0.0, 1.0) ** 2)
+            points = points + shift[:, None] * ways
+            a[of], b[of] = points[:-1], points[1:]
             normal[of] = B.normals(a[of], b[of], np.tile(ways, (len(of), 1)))
     if by_joints:
         a, b = lines
@@ -1026,33 +1081,60 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
     # where bars of different planes meet (a frame in 3D): a ball the bars' ends lie in, and round it the planes
     # are blended in space (`B.body` knots). A joint is where members' ends lie together
     from scipy.spatial import cKDTree
-    tips, whose = [], []
+    tips, traced, whose = [], [], []
     for m in np.unique(net.branch):
         of = np.flatnonzero(net.branch == m)
         points = np.concatenate([a[of], b[of]])
         alone = np.array([len(n) for n in cKDTree(points).query_ball_point(points, 1e-6)]) == 1
         tips += list(points[alone])
+        traced += list(np.concatenate([lines[0][of], lines[1][of]])[alone])     # (where the trace had it)
         whose += [int(of[i % len(of)]) for i in np.flatnonzero(alone)]      # (the piece that ends there)
     knots, knot_size, knot_blend, knot_reach = [], [], [], []
     lofted = []      # the joints that are lofts: the member ends, (member, 0 its start or 1 its end), that meet there
+    meeting = []     # ... and every joint outside the bosses and Keep (Joints PicoGK: a node each)
     if len(tips) > 1:
         tips, whose = np.array(tips), np.array(whose)
         size_ = np.maximum(0.5 * (width + width_b), thick)       # per piece: its member's larger side
         for m in np.unique(net.branch):
             size_[net.branch == m] = np.median(size_[net.branch == m])
+        thin_ = np.minimum(0.5 * (width + width_b), thick)      # ... and its smaller side
+        for m in np.unique(net.branch):
+            thin_[net.branch == m] = np.median(thin_[net.branch == m])
+        # Ends the trace joined are one joint, wherever laying the members in their planes moved them (a few mm).
+        # Other ends are one joint within BAR_KNOT_NEAR x the narrower member's larger side, both in a boss or Keep
+        # or both outside, and a member's own two ends within that x its smaller side (a stub, shorter than it is
+        # thick). By the wider member's side, a member drawn 39 mm wide (a plate the optimizer left beside a ring)
+        # chained seven members' ends 37 mm apart into one joint: the short ones among them, that plate too, were
+        # left out as stubs, and a bar's end in the ring was lofted to bars 30 mm away, the ring hanging by a hair
+        traced = np.array(traced)
+        inner = at(depth, tips) < 0
         group = np.arange(len(tips))
-        for i, j in sorted(cKDTree(tips).query_pairs(BAR_KNOT_NEAR * float(size_.max()))):
-            if np.linalg.norm(tips[i] - tips[j]) < BAR_KNOT_NEAR * max(size_[whose[i]], size_[whose[j]]):
+        for i, j in sorted(cKDTree(tips).query_pairs(BAR_KNOT_NEAR * float(size_.max()) + voxel)):
+            pi, pj = whose[i], whose[j]
+            if net.branch[pi] == net.branch[pj]:
+                one = np.linalg.norm(tips[i] - tips[j]) < BAR_KNOT_NEAR * float(thin_[pi])
+            else:
+                one = (np.linalg.norm(traced[i] - traced[j]) < 0.5 * voxel
+                       or (inner[i] == inner[j] and np.linalg.norm(tips[i] - tips[j]) < BAR_KNOT_NEAR * min(size_[pi], size_[pj])))
+            if one:
                 group[group == group[j]] = group[i]
         starts = {int(m): a[np.flatnonzero(net.branch == m)[0]] for m in np.unique(net.branch)}
         for g in np.unique(group):
             of = whose[group == g]
             centre = tips[group == g].mean(axis=0)
-            if BAR_LOFT and walls <= 0 and not by_joints and len(of) > 1 and float(at(depth, centre[None])[0]) >= 0:
+            outside = len(of) > 1 and float(at(depth, centre[None])[0]) >= 0
+            ends_ = [(int(net.branch[i]), 0 if np.linalg.norm(tip - starts[int(net.branch[i])]) < 1e-6 else 1)
+                     for i, tip in zip(of, tips[group == g])]
+            if outside:
+                if walls > 0:     # (a node per wall: one across both was a web from wall to wall)
+                    for one in np.unique(layer[of]):
+                        meeting.append([e for e, i in zip(ends_, of) if layer[i] == one])
+                else:
+                    meeting.append(ends_)
+            if BAR_LOFT and walls <= 0 and not by_joints and outside:
                 # a free part's joint: no bar runs through it or ends in it, each is lofted into the others
                 # (`B.lofts`); no fillets in a plane, no ball
-                lofted.append([(int(net.branch[i]), 0 if np.linalg.norm(tip - starts[int(net.branch[i])]) < 1e-6 else 1)
-                               for i, tip in zip(of, tips[group == g])])
+                lofted.append(ends_)
                 continue
             if len(set(layer[of].tolist())) < 2:
                 continue
@@ -1064,21 +1146,38 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
             knot_reach.append(BAR_KNOT_REACH * float(size_[of].max()))
     flat_a = flat_b = None
     curves = ()
-    if lofted:
+    widest = (float(min(width.min(), width_b.min())), float(max(width.max(), width_b.max())))
+    if lofted and joints != "PicoGK":
         made_ = B.lofts(a, b, normal, width, width_b, thick, net.branch, lofted, edge)
         member, layer, blend = np.asarray(member)[made_.piece], layer[made_.piece], blend[made_.piece]
         thick_b = None if thick_b is None else thick_b[made_.piece]
         twist = None if twist is None else twist[made_.piece]
         a, b, normal, width, width_b, thick = made_.a, made_.b, made_.normal, made_.width, made_.width_b, made_.thick
         flat_a, flat_b, curves = made_.flat_a, made_.flat_b, made_.curves
-    drawn = lambda fills=(), seams=False: B.body(
-        a, b, normal, width, thick, blend, edge, edge_shape, reach=max(float(blend.max()), edge, 1.0) + 1.0,
+        widest = (float(min(width.min(), width_b.min())), float(max(width.max(), width_b.max())))
+        if follow and BAR_CURVES:
+            # the members as smooth curves through their pieces' ends (as straight pieces every few degrees of bend
+            # was a facet, and where a member left a piece's plane the next piece's round end stood out as an arc)
+            smooth, used = B.member_curves(a, b, normal, width, width_b, thick, member, flat_a, flat_b)
+            keep = ~used
+            a, b, normal, width, width_b, thick = a[keep], b[keep], normal[keep], width[keep], width_b[keep], thick[keep]
+            member, layer, blend = np.asarray(member)[keep], layer[keep], blend[keep]
+            flat_a, flat_b = np.asarray(flat_a)[keep], np.asarray(flat_b)[keep]
+            thick_b = None if thick_b is None else thick_b[keep]
+            twist = None if twist is None else twist[keep]
+            curves = list(curves) + smooth
+    drawn =lambda fills=(), seams=False: B.body(
+        a, b, normal, width, thick, blend, edge, edge_shape, reach=max(float(blend.max()) if len(blend) else 0.0, edge, 1.0) + 1.0,
         width_b=width_b, member=member, layer=layer, thick_b=thick_b, twist=twist,
         chain=net.branch if by_joints else None, knots=np.array(knots).reshape(-1, 3),
         knot_size=knot_size, knot_blend=knot_blend, knot_reach=knot_reach,
         flat_a=flat_a, flat_b=flat_b, curves=curves, fills=fills, seams=seams)
-    field = drawn()
-    if lofted and BAR_FILL and made_.joints:
+    if joints == "PicoGK":
+        field = _picogk_bars(a, b, normal, width, width_b, thick, net.branch, meeting,
+                             float(np.median(radius)), edge)
+    else:
+        field = drawn()
+    if lofted and joints != "PicoGK" and BAR_FILL and made_.joints:
         # a joint's lofts cover its middle each with its own faces, with grooves and steps between them, and leave
         # a dimple on the outside of a corner in space: each joint's surface flows out there (`B.fills`), read off
         # the bars as drawn
@@ -1101,12 +1200,12 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
     if pieces((F.Context(grid).eval_full(field) < 0) & (inside < 0) | held) > pieces(members | held):
         return None, "loose"
     return field, SimpleNamespace(bars=net.members, pieces=len(net.a), fillet=float(np.median(radius)),
-                                  width=(float(min(width.min(), width_b.min())), float(max(width.max(), width_b.max()))))
+                                  width=widest)
 
 
 def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None, min_thickness=0.0, check=None,
             skin=2.0, trim=True, fillet=0.0, members=None, even=0.0, axis=None, edge=0.0, edge_shape="round",
-            members_as="optimized", bar_size=0.0, walls=0.0, mirror=(), bar_form="follow"):
+            members_as="optimized", bar_size=0.0, walls=0.0, mirror=(), bar_form="follow", bar_joints="lofted"):
     """(body, density field, (note text, warnings) of its Static Analysis, that analysis' fields or
     None) of a saved state, kept for a few states. Members are at least the min thickness (automatic:
     MIN_MEMBER elements) after the smoothing, whatever it is. `check`: (conditions, material, detail)
@@ -1115,12 +1214,12 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
     the skin's bosses and Keep. `members(state)`: gives the members' field of a state saved without one
     (`T.members_field`), or None when it cannot. `even`: Even out (`T.even_out`, of the members only: not for a
     state without their field), `axis`: Extrude along's. `edge`: mm, the edges where the shape meets the
-    design space's faces rounded, or chamfered (`edge_shape`; `F.intersect_edged`)."""
+    design space's faces rounded, or chamfered (`edge_shape`; `F.intersect_edged`). `bar_joints`: `_bars`' joints."""
     # (the material's strength is not in the topology key, but the safety factor needs it)
     base_key = (key, int(state["iteration"]), bool(state["done"]), str(state.get("level", "")), smoothing,
                 check[1].key if check else None, bool(trim) and check is not None, float(skin))
     memo_key = (*base_key, float(fillet), float(even), float(edge), str(edge_shape), str(members_as), float(bar_size),
-                str(bar_form))
+                str(bar_form), str(bar_joints))
     if memo_key in _TOPO_RESULTS:
         _TOPO_RESULTS.move_to_end(memo_key)
         return _TOPO_RESULTS[memo_key]
@@ -1176,7 +1275,8 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
         if members_as == "bars" and smooth is not None:
             # the members drawn again as bars along their centre lines, joined to the same bosses and Keep
             bars, about = _bars(made, body, avoid_body, fixed, bar_size, 0.0 if bar_size > 0 else thinnest, walls,
-                                float(fillet), float(edge), edge_shape, mirror, follow=bar_form == "follow")
+                                float(fillet), float(edge), edge_shape, mirror, follow=bar_form == "follow",
+                                joints=bar_joints)
             if bars is not None:
                 out, made.metadata["bars"] = bars, about
             else:
@@ -1436,6 +1536,14 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                 "curved where the member is, and (with Bar size auto) swells and tapers as the member does, "
                 "wider towards a joint that carries more. straight = straight bars between the joints, each "
                 "of one width: the plainest frame."),
+       Port("bar_joints", "text", "lofted", choices=["lofted", "PicoGK"], label="Joints",
+            when={"members_as": ["bars"]},
+            doc="How the bars meet. lofted = in a part without Walls each bar is cut short of a joint and lofted "
+                "into every bar it meets, the joint's hollows filled; in Walls the bars are blended in the wall's "
+                "plane. PicoGK = the bars are straight-sided tubes and every joint a node with flat faces (the "
+                "convex hull of its bars' ends), joined by LEAP 71's PicoGK kernel, which rounds every inside "
+                "corner by the bars' fillet (out by the radius and back in): crisp bars with clean fillets. It "
+                "needs PicoGK's runtime (python tools/get_picogk.py). Changing it does not optimize again."),
        Port("bar_size", "number", 0.0, label="Bar size", unit="mm", zero="auto", slider=(0, 12),
             when={"members_as": ["bars"]},
             doc="How wide every bar is, mm. 0 = as wide as the optimized member: its own section, along the "
@@ -1475,7 +1583,7 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
              smoothness=0.0, symmetry="none", coarse_start="yes", prefer_body=None, prefer_strength=0.5,
              dead_ends="remove", max_iterations=T.MAX_ITERATIONS, show="shape", max_section=0.0, extrude="none",
              fillet=0.0, even=T.EVEN, edge=0.0, edge_shape="round", walls=0.0, members_as="optimized",
-             bar_size=0.0, bar_form="follow"):
+             bar_size=0.0, bar_form="follow", bar_joints="lofted"):
     """The stiffest shape for a given mass: keeps Keep % of the design space where the loads need it.
     Press Optimize on the node (it takes a while; the shape grows in the 3D view, Stop keeps the
     shape so far). Previews show the last result for these settings."""
@@ -1528,6 +1636,8 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
         raise GraphError("bar size must be 0 (automatic) or more (mm)")
     if bar_form not in ("follow", "straight"):
         raise GraphError("bar form must be follow or straight")
+    if bar_joints not in ("lofted", "PicoGK"):
+        raise GraphError("joints must be lofted or PicoGK")
     if walls > 0:   # (an Avoid body like any other: in the topology key through its own)
         hollow = _hollow(space, float(walls), keep_body, conditions, float(skin), float(min_thickness))
         avoid_body = hollow if avoid_body is None else F.union(avoid_body, hollow)
@@ -1593,7 +1703,7 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
                                                     even=float(even), axis=T.extrude_axis(extrude),
                                                     edge=float(edge), edge_shape=edge_shape,
                                                     members_as=members_as, bar_size=float(bar_size),
-                                                    walls=float(walls), bar_form=bar_form,
+                                                    walls=float(walls), bar_form=bar_form, bar_joints=bar_joints,
                                                     mirror=[(a, 0.5 * float(body.bounds[0][a] + body.bounds[1][a]))
                                                             for a in T.mirror_axes(symmetry)])
     history = np.asarray(state["history"]).reshape(-1, 4)

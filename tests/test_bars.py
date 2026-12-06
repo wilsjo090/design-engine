@@ -145,14 +145,16 @@ def test_bars_that_follow_keep_their_members_width_and_curve():
     wide = lambda at: 2.0 * np.floor(2.0 + 3.5 * (np.clip(at, 8, 52) - 8) / 44.0) + 1.0    # (in whole samples)
     for at, width in ((net.a[low, 0], net.width_a[low]), (net.b[low, 0], net.width_b[low])):
         clear = (at > 11) & (at < 49)          # (at its ends a member's line has the joint's material too)
-        assert clear.sum() >= 2 and np.abs(width - wide(at))[clear].max() < 1.3
+        # (an even taper takes few pieces, its width smoothed over FOLLOW_WIDTH widths)
+        assert clear.sum() >= 1 and np.abs(width - wide(at))[clear].max() < 1.3
     assert net.width_b[low].max() - net.width_a[low].min() > 3.0
     assert net.span[low] == pytest.approx(5.0, abs=0.6) and net.span[~low] == pytest.approx(5.0, abs=0.6)
     assert net.width[~low] == pytest.approx(5.4, abs=1.6)       # (6 to 7 samples up and down, 4 to 6.5 across it)
     # along the member's own line: the curved one's pieces lie on its curve, a piece's ends are its neighbours'
     ends = np.concatenate([net.a[~low], net.b[~low]])
     inside = (ends[:, 0] > 10) & (ends[:, 0] < 50)
-    assert np.abs(ends[inside, 1] - _bow(ends[inside, 0])).max() < 1.0
+    # (a fair line: a cubic through the member's smoothed line, which may sit up to 1.5 samples off its bow)
+    assert np.abs(ends[inside, 1] - _bow(ends[inside, 0])).max() < 1.5
     order = np.flatnonzero(~low)
     assert np.abs(net.b[order[:-1]] - net.a[order[1:]]).max() < 1e-9
     assert np.abs(net.width_b[order[:-1]] - net.width_a[order[1:]]).max() < 1e-9
@@ -169,6 +171,24 @@ def test_bars_that_follow_keep_their_members_width_and_curve():
     # mirrored: the widths go with their ends
     both = B.mirrored(net, 0, 30.0)
     assert len(both.width_a) == len(both.a) == len(both.span) and np.all(both.width == 0.5 * (both.width_a + both.width_b))
+
+
+def test_a_collar_round_the_body_a_bar_ends_in_is_not_the_bars_width():
+    # a bar 5 samples square between two fixed blocks, and a sheet 2 samples thick over the face of one of them,
+    # 40 x 16 samples, as the collar the optimizer leaves round a boss: it has no line of its own, and counted to
+    # the bar it made the bar's end three times as wide (the bolted bracket at Keep 25%: bars of 15-39 mm beside 7)
+    x, y, z = np.meshgrid(np.arange(60), np.arange(41), np.arange(16), indexing="ij")
+    fixed = (x < 8) | (x >= 52)
+    bar = (np.abs(y - 20) <= 2) & (z >= 5) & (z < 10)
+    collar = (x >= 8) & (x < 10)
+    up = lambda points: np.tile([0.0, 0.0, 1.0], (len(points), 1))
+    net = B.trace(fixed | bar | collar, fixed, (0.0, 0.0, 0.0), 1.0, follow=True, normal=up)
+    alone = B.trace(fixed | bar, fixed, (0.0, 0.0, 0.0), 1.0, follow=True, normal=up)
+    assert net.members == alone.members == 1
+    widths, own = np.concatenate([net.width_a, net.width_b]), np.concatenate([alone.width_a, alone.width_b])
+    # (what lies within twice its half thickness of its line still widens it into the body: the collar's
+    # corner with the bar; counting the whole collar read 8.9 at the end and 7.0 along it, against 5.9 and 5.3)
+    assert widths.max() < own.max() + 1.5 and np.median(widths) < np.median(own) + 0.7
 
 
 def test_a_bar_can_taper_and_a_members_pieces_join_without_a_bulge():
@@ -556,3 +576,141 @@ def test_a_stub_between_two_joints_that_count_as_one_is_left_out():
     from scipy import ndimage
     values = F.Context(Grid((-24.0, -30.0, -5.0), (30.0, 30.0, 5.0), 0.25)).eval_full(body)
     assert ndimage.label(values < 0)[1] == 1
+
+
+def _closed(vertices, triangles):
+    """Every edge used by exactly two triangles, once each way (closed and consistently turned)."""
+    t = np.asarray(triangles)
+    directed = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    pairs, counts = np.unique(directed, axis=0, return_counts=True)
+    reverse = {tuple(p) for p in pairs}
+    return bool((counts == 1).all() and all((b, a) in reverse for a, b in pairs))
+
+
+def _volume(vertices, triangles):
+    p = np.asarray(vertices)[np.asarray(triangles)]
+    return float(np.einsum("ij,ij->i", p[:, 0], np.cross(p[:, 1], p[:, 2])).sum() / 6.0)
+
+
+def _corner():
+    """Two square bars meeting at the origin (a corner in the xy plane), 4 wide and 3 thick, normals along z:
+    one along x in two pieces with a slight bend, and one along y."""
+    a = np.array([[-30.0, 0, 0], [-15, 1, 0], [0, 0, 30]])
+    b = np.array([[-15.0, 1, 0], [0, 0, 0], [0, 0, 0]])
+    a[2] = [0.0, 30, 0]
+    normal = np.tile([0.0, 0, 1], (3, 1))
+    return a, b, normal, np.full(3, 4.0), np.full(3, 4.0), np.full(3, 3.0), np.array([0, 0, 1])
+
+
+def test_square_tubes_are_closed_and_a_joint_gets_a_node():
+    a, b, normal, width, width_b, thick, member = _corner()
+    meshes = B.square_tubes(a, b, normal, width, width_b, thick, member, [[(0, 1), (1, 1)]])
+    assert len(meshes) == 3                       # two tubes and the joint's node
+    for vertices, triangles in meshes:
+        assert _closed(vertices, triangles)
+        assert _volume(vertices, triangles) > 0   # turned outwards
+    long = np.linalg.norm(b[0] - a[0]) + np.linalg.norm(b[1] - a[1])
+    assert _volume(*meshes[0]) == pytest.approx(4.0 * 3.0 * long, rel=0.01)
+    assert _volume(*meshes[1]) == pytest.approx(4.0 * 3.0 * 30.0, rel=1e-6)
+    node = meshes[2][0]          # the hull of both bars' end sections, and those half their larger side along each
+    assert node[:, 0].min() == pytest.approx(-2.0, abs=0.3) and node[:, 0].max() == pytest.approx(2.0, abs=1e-6)
+    assert node[:, 1].min() == pytest.approx(-2.0, abs=0.3) and node[:, 1].max() == pytest.approx(2.0, abs=0.3)
+    assert np.abs(node[:, 2]).max() == pytest.approx(1.5)
+
+
+def test_picogk_rounds_the_inside_corners_of_the_bars():
+    from engine import picogk
+    if not picogk.available():
+        pytest.skip("PicoGK's runtime is not installed (tools/get_picogk.py)")
+    # two bars 4 wide and 3 thick crossing as a plus: four inside corners
+    a, b = np.array([[-30.0, 0, 0], [0, -30, 0]]), np.array([[30.0, 0, 0], [0, 30, 0]])
+    meshes = B.square_tubes(a, b, np.tile([0.0, 0, 1], (2, 1)), np.full(2, 4.0), np.full(2, 4.0), np.full(2, 3.0),
+                            np.array([0, 1]), [])
+    plain = picogk.closed_mesh(meshes, 0.2, 0.0)
+    rounded = picogk.closed_mesh(meshes, 0.2, 2.0)
+    for vertices, triangles in (plain, rounded):
+        assert _closed(vertices, triangles) and _volume(vertices, triangles) > 0
+    assert _volume(*plain) == pytest.approx(2 * 4.0 * 3.0 * 60.0 - 4.0 * 4.0 * 3.0, rel=0.01)
+    # a fillet of radius 2 in each corner: (1 - pi / 4) r^2 x the thickness each; the outside stays
+    fillets = 4 * (1 - math.pi / 4) * 2.0 ** 2 * 3.0
+    assert _volume(*rounded) - _volume(*plain) == pytest.approx(fillets, rel=0.25)
+    for k in range(3):
+        assert np.ptp(rounded[0][:, k]) == pytest.approx(np.ptp(plain[0][:, k]), abs=0.05)
+    side = rounded[0][np.abs(rounded[0][:, 2]) < 0.5]       # (the sides, half way up)
+    corner = np.linalg.norm(side[:, :2] - [2.0, 2.0], axis=1).min()     # the bars' inside corner, filled
+    assert corner == pytest.approx(math.sqrt(2) * 2.0 - 2.0, abs=0.1)
+
+
+def test_joints_picogk_draw_the_bars_as_one_rounded_mesh(monkeypatch):
+    # three struts from a joint in the middle of a cube to three balls (the bosses): straight-sided bars and a node,
+    # joined by PicoGK, as the distance to its mesh; kept on the SSD, so the second time PicoGK is not run
+    from types import SimpleNamespace
+    from scipy.spatial import cKDTree
+    from engine import picogk
+    from engine.graph import nodes_fea as NF
+    if not picogk.available():
+        pytest.skip("PicoGK's runtime is not installed (tools/get_picogk.py)")
+    tips = np.array([[14.0, 0, 0], [-7.0, 12.0, 0], [-7.0, -12.0, 0]])
+    line = np.concatenate([np.linspace(0.0, 1.0, 200)[:, None] * tip for tip in tips])
+    axis = np.arange(-20.0, 20.25, 0.5)
+    points = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1).reshape(-1, 3)
+    values = (cKDTree(line).query(points)[0] - 2.5).reshape((len(axis),) * 3).astype(np.float32)
+    made = SimpleNamespace(values=values, start=np.full(3, -20.0), voxel=0.5)
+    ends = F.union(F.union(*(F.ball(tuple(t), 4.0) for t in tips[:2])), F.ball(tuple(tips[2]), 4.0))
+    space = F.box((0.0, 0.0, 0.0), (40.0, 40.0, 40.0))
+    draw = lambda: NF._bars(made, space, None, ends, 0.0, 2.0, 0.0, 1.5, 0.0, "round", joints="PicoGK")
+    field, about = draw()
+    assert field is not None and about.bars == 3 and hasattr(field, "mesh")
+    read = lambda body, p: float(F.Context(Grid.block(np.asarray(p, float), 1.0, (0, 0, 0), (1, 1, 1))).eval_full(body).ravel()[0])
+    assert read(field, (0.0, 0, 0)) < -1.0 and read(field, (7.0, 0, 0)) < -1.0 and read(field, (0.0, 0, 8.0)) > 4.0
+    # between two struts, by the joint: filled by the node and the fillet
+    between = 3.0 * np.array([math.cos(math.radians(60)), math.sin(math.radians(60)), 0.0])
+    assert read(field, between) < 0.0
+    monkeypatch.setattr(picogk, "closed_mesh", lambda *a, **k: pytest.fail("PicoGK ran again"))
+    again, _ = draw()
+    assert again.key == field.key
+
+def test_a_bar_laid_in_its_plane_keeps_its_end_in_the_boss(monkeypatch):
+    # a member waving in the plane z = 4 from one boss, then dipping into another whose middle lies 7 mm under that
+    # plane: laid in its plane whole, the end was pulled towards the plane (the bolted bracket's bar beside a top
+    # ring: 7 mm, out of the ring, its square end standing beside it as a corner); it stays where the trace put it
+    # in the boss, and the member bends to it
+    from types import SimpleNamespace
+    from scipy.spatial import cKDTree
+    from engine.graph import nodes_fea as NF
+    x = np.linspace(-22.0, 12.0, 400)
+    dip = np.linspace([12.0, 0.0, 4.0], [25.0, 0.0, -3.0], 200)
+    line = np.concatenate([np.column_stack([x, 2.0 * np.sin(np.pi * (x + 22.0) / 8.5), np.full_like(x, 4.0)]), dip])
+    axes = [np.arange(-30.0, 34.25, 0.5), np.arange(-12.0, 12.25, 0.5), np.arange(-10.0, 10.25, 0.5)]
+    points = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    values = (cKDTree(line).query(points)[0] - 2.0).reshape([len(a) for a in axes]).astype(np.float32)
+    made = SimpleNamespace(values=values, start=np.array([a[0] for a in axes]), voxel=0.5)
+    boss = np.array([25.0, 0.0, -3.0])
+    ends = F.union(F.ball((-22.0, 0.0, 4.0), 4.0), F.ball(tuple(boss), 6.0))
+    space = F.box((2.0, 0.0, 0.0), (64.0, 30.0, 16.0))
+    seen = {}
+    trace, body = B.trace, B.body
+
+    def traced(*args, **kwargs):
+        seen["net"] = trace(*args, **kwargs)
+        return seen["net"]
+
+    def drawn(a, b, normal, *args, **kwargs):
+        seen.update(a=a, b=b)
+        return body(a, b, normal, *args, **kwargs)
+    monkeypatch.setattr(B, "trace", traced)
+    monkeypatch.setattr(B, "body", drawn)
+
+    def far_end():
+        field, about = NF._bars(made, space, None, ends, 0.0, 2.0, 0.0, 0.0, 0.0, "round")
+        assert field is not None and about.bars == 1
+        net, tips = seen["net"], np.concatenate([seen["a"], seen["b"]])
+        was = np.concatenate([net.a, net.b])
+        return was[np.argmin(np.linalg.norm(was - boss, axis=1))], tips[np.argmin(np.linalg.norm(tips - boss, axis=1))]
+    was, now = far_end()
+    assert np.linalg.norm(was - boss) < 6.0 - 1.0          # the trace ends it in the boss ...
+    assert np.linalg.norm(now - was) < 0.05                # ... and there it stays
+    assert np.abs(seen["a"][:, 2] - 4.0).min() < 0.5       # the member laid in its plane away from it
+    monkeypatch.setattr(NF, "BAR_ENDS_STAY", False)
+    was, now = far_end()
+    assert np.linalg.norm(now - was) > 1.0                 # (laid whole, the end moved towards the plane)

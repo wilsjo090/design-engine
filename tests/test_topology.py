@@ -1563,7 +1563,18 @@ def test_the_node_joins_members_bosses_and_keep_with_a_fillet(box_step, box, mon
     recipe["nodes"]["topo"]["inputs"]["bar_form"] = "bent"
     with pytest.raises(Exception, match="(?i)bar form"):
         run("preview", 9, 2.0)
-    recipe["nodes"]["topo"]["inputs"].update(members_as="optimized", bar_size=0.0, bar_form="follow")
+    # Joints PicoGK: the same bars as straight-sided tubes and nodes, joined by PicoGK (when its runtime is here)
+    from engine import picogk
+    recipe["nodes"]["topo"]["inputs"].update(bar_form="straight", bar_joints="PicoGK")
+    if picogk.available():
+        joined, v9, events = run("preview", 10, 2.0, edge=0.5)
+        assert not any(e["type"] == "progress" and e.get("step") == "iteration" for e in events)
+        assert np.all(v9[:, :, -9:] < 0) and ndimage.label(v9 < 0)[1] == 1 and "safety factor" in joined.note
+    recipe["nodes"]["topo"]["inputs"]["bar_joints"] = "welded"
+    with pytest.raises(Exception, match="(?i)joints"):
+        run("preview", 10, 2.0)
+    recipe["nodes"]["topo"]["inputs"].update(members_as="optimized", bar_size=0.0, bar_form="follow",
+                                             bar_joints="lofted")
     # Walls: the design space hollow, walls along its faces (part of the key: optimized on its own)
     recipe["nodes"]["topo"]["inputs"].update(edge_shape="round", walls=3.0)
     hollow, v6, events = run("preview", 6, 0.0)

@@ -3821,3 +3821,48 @@ instead of their sections: a tilted bar's faces did not meet the joint's at the 
 
 The user's verdict (2026-11-24), after one plane, one body (mix), a node, patched joints and face by face: the fill (`bars.fills`, the
 curvature flow, nodes_fea.BAR_FILL) still looks best. It stays the default; LOFT_PLANE, LOFT_NODE, BAR_PATCH and LOFT_FACES stay off.
+
+### PicoGK joints (2026-12-05/06)
+
+The bracket's weakest spot in every variant is the notch where ring 2 meets the crop of the design space (about -53, 21, 19:
+`docs/organic_parts/bracket_ring2_stress.png`); a wider bar there and 5.5 mm rings took the safety factor to 0.69, but the gain grows
+with the mass (`bracket_thicker_bar.png`, `bracket_thicker_rings.png`). For nicer joints, two other ways to make the bars were tried
+in scratch code on the captured Keep 25% bracket (medium check; the bars as they were: safety 0.454, 7.87 mm, 51.9 cm3):
+
+- A subdivision skin (a cage of chamfered rectangles along the members, convex-hull nodes, Catmull-Clark, the distance to it): no
+  creases anywhere, but rounder sections, 0.420 (`bracket_subdivision_skin.png`).
+- LEAP 71's PicoGK (OpenVDB voxels, Apache-2.0; the Windows runtime of its NuGet package by ctypes). Its closing (DoubleOffset +r, -r)
+  rounds every inside corner by r. On the bars as they were, r 4: 0.472, 7.75 mm, 52.5 cm3 (`bracket_picogk.png`). Its own round
+  lattice beams (the members' section areas): 0.337. Straight-sided tubes along the members and a convex node per joint (the hull of
+  its bars' end sections and the same half a side along them), the bosses in PicoGK too: r 3 0.456, 8.36 mm, 50.3 cm3; r 4 0.456,
+  8.04 mm, 51.1 cm3; chamfered tubes (15% / 30% of the half side) 0.365 / 0.348 (`bracket_picogk_square.png`). The user asked for the
+  square bars in the engine.
+
+Built (Topology Optimization, Joints PicoGK; `bars.square_tubes`, `nodes_fea._picogk_bars`, `engine/picogk.py`, `tools/get_picogk.py`):
+the tubes and nodes go to PicoGK, closed by the bars' middle fillet, and come back as PicoGK's mesh (935k triangles on the bracket,
+reduced to 215k within 0.01 mm in 1.9 s; PicoGK 7 s at 0.26 mm voxels), kept on the SSD; the body is the distance to it. The bosses
+and Keep are joined by the engine's own fillet as before, so Keep stays exact and no boss is meshed: 0.443, 8.8 mm, 50.1 cm3 at r 2.69
+(the Fillet), 8.56 mm at r 3. What did not work: PicoGK's slices (`Voxels_GetZSlice`) run from the largest y down, read as they come
+the body was a mirror image and the deflection doubled; one mesh of several overlapping closed tubes confuses its inside, each is
+rendered and added on its own; its values are a band of 3 voxels each side, so a sampled body needs distances farther out, and
+scipy's distance transform takes ~60 bytes per sample (3.7 GB for the bracket's 62M): hence the mesh. Tubes made of the bars' straight
+pieces showed a band at every corner along a curved bar (Bar form follow): they now run along the pipes' Hermite spline through the
+pieces' ends, a section every `TUBE_TURN` (1.5) degrees. A closing also fills holes narrower than 2r; the crop puts the design
+space's own holes back.
+
+In the editor (the test editor, `topo_wall_bracket_bolted-frame2.json`, Keep 13%, detail fine, 27 bars 4 to 12 mm wide): lofted
+safety 0.385, deflection 9.93 mm, the node's result 107 s (the Draft 115 s); PicoGK 0.378, 10.1 mm, 44 s (34 s with its mesh on the
+SSD), Medium and Final then only meshed the view (10 s). Pictures: `bracket_picogk_engine.png` (lofted left, PicoGK right). The
+PicoGK bars are crisp, filleted inside and smooth along their length; its joints are faceted nodes (the hull's flat faces), and the
+lofted joints' steps and grooves are gone.
+
+A sharp corner beside a top ring (2026-12-06, the user circled it on the editor's PicoGK picture; the lofted version had it
+too): the flat end of a bar 8 mm wide running up beside the ring. The trace ends that bar 3.7 mm inside the ring, but laying a
+member in one plane (`_bars`: a member that mostly looks one way gets that normal and all its points at the median depth along
+it) pulled its end 7 mm out of the ring, since the plane of a bar beside a ring lies outside it. Ends in a boss or Keep now stay
+where the trace put them and the member bends to them within `bars.BEND` x its width (`nodes_fea.BAR_ENDS_STAY`; free parts
+only, walls unchanged): the bar flows into the ring with its fillet and the corner is gone (`bracket_bar_ends_kept.png`, top).
+Editor recipe: safety 0.378, deflection 10.1 -> 10.0 mm. On the Keep 25% bracket two more ends, at the lower eyes, came 7 mm
+back into their eyes (a square step beside each eye before), other ends under 1 mm: 0.448 -> 0.450, 8.70 -> 8.68 mm, 50.17 ->
+50.10 cm3. Tried first and taken out: a free end near a ring moved onto the hole's wall (`trace(latch=)`): that end was not
+free, so it changed nothing. The other two bracket recipes have no result saved for their settings: not run.

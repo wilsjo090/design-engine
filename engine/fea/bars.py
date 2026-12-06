@@ -41,7 +41,18 @@ SPUR = 2.0        # x its width: a loose end shorter than this is no bar
 MERGE = 1.5       # x the width: joints nearer than this are one joint
 STRAIGHT = 1.0    # x the width: a straight bar's pieces stay this near the member's centre line
 CURVE = 0.02      # x the width: ... and a bar that follows its member this near its line and its width
-SMOOTH = 3.0      # samples: the centre line and the width along it are smoothed by this before they are followed
+SMOOTH = 3.0      # samples: the centre line and the width along it are smoothed by this before they are followed ...
+FOLLOW_WIDTH = 3.0    # x the member's width: the width along a bar that follows its member is smoothed by this (by the
+                      # line's 1 the width doubled and halved along a bar within a few widths: it read as waves)
+FAIR_FIT = 0.3    # x the member's width: a bar that follows its member runs along a fair line (`_fair_line`: a cubic
+                  # spline with as few pieces as keep it this near the member's smoothed line; smoothed alone, the long
+                  # bars still turned one way and back 3 or 4 times)
+FAIR_HOLD = 1.5   # x the member's width: within this of either end the bar keeps its member's own (smoothed) line,
+                  # going over to the fair line smoothly (fair to its ends, a bar ran into the top ring of the bolted
+                  # bracket at another angle than its member and the stress there rose from 116 to 153 MPa)
+FAIR_PIECES = 4   # ... with at most this many pieces
+FOLLOW_SMOOTH = 1.0   # x the member's width: ... or by this, where more (at 3 samples a bar that follows its member waved
+                      # along it with the skeleton's steps: waves of 2-4 widths, which the smooth curves showed plainly)
 WIDEST = 1.6      # x a member's median width: a bar is at most this wide (a gusset at a joint is the fillet's)
 SPAN = 24         # samples: how far each way a member's thickness is measured through a line sample
 INTO = 1.0        # x the width: a joint at a fixed body lies this far inside it
@@ -86,7 +97,7 @@ LOFT_PLANE_SPREAD = 0.3   # x the bars' side: lofts' middles spread less than th
 LOFT_PLANE_TILT = 0.7     # a loft whose middle runs steeper than 45 degrees out of the plane keeps its own section
 LOFT_PLANE_OFF = 0.25     # x the joint's thickness: ... and so does one whose middle lies farther than this off the plane
 CUBE = np.ones((3, 3, 3), dtype=bool)
-VERSION = 37
+VERSION = 44
 
 
 def _chains(skeleton, anchor):
@@ -182,6 +193,52 @@ def _smooth_line(points, sigma):
     return ndimage.gaussian_filter1d(more, sigma, axis=0, mode="nearest")[n:n + len(points)]
 
 
+def _fair_line(points, tol, hold=0.0):
+    """`points` ((n, 3), a line's samples) replaced by a fair line through its two ends: a cubic spline fitted to them by
+    least squares, with as few pieces (up to FAIR_PIECES) as keep it within `tol` of every sample. A cubic of one piece
+    turns at most twice; the smoothed line itself waved with the skeleton's steps. Returns the fair line at the same
+    samples (by their share of the length), so that what goes with them (widths) still matches. Within `hold` of
+    either end it goes over smoothly to the line as it was (where a bar joins, its member's shape carries the load)."""
+    from scipy.interpolate import make_lsq_spline
+    points = np.asarray(points, dtype=np.float64)
+    if len(points) < 8:
+        return points
+    run = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    if run[-1] <= 0:
+        return points
+    u = run / run[-1]
+    weight = np.ones(len(points))
+    middle = np.ones(len(points), dtype=bool)
+    if hold > 0:
+        # the line within `hold` of an end is not fitted (the trace pulls an end in a boss to the boss's axis: pinned
+        # there, the fair line carried that jog along the whole bar, and the bolted bracket's bar under its top ring
+        # was laid in a plane turned 80 degrees, stress 116 -> 153 MPa); the ends come back by the blend below
+        middle = np.minimum(run, run[-1] - run) > hold
+        if middle.sum() < 8:
+            return points
+        weight[~middle] = 1e-3
+    else:
+        weight[[0, -1]] = 1e4             # (its ends stay where they are: the joints)
+    best = points
+    for pieces in range(1, FAIR_PIECES + 1):
+        inner = np.interp(np.linspace(0.0, 1.0, pieces + 1)[1:-1], np.linspace(0.0, 1.0, len(u)), u)
+        knots = np.concatenate([[0.0] * 4, inner, [1.0] * 4])
+        try:
+            spline = make_lsq_spline(u, points, knots, k=3, w=weight)
+        except (ValueError, np.linalg.LinAlgError):
+            break
+        best = spline(u)
+        if float(np.linalg.norm(best - points, axis=1)[middle].max()) <= tol:
+            break
+    if hold > 0 and best is not points:
+        near = np.minimum(run, run[-1] - run) / hold
+        keep = np.clip(1.0 - near, 0.0, 1.0)
+        keep = keep * keep * (3.0 - 2.0 * keep)
+        best = best + keep[:, None] * (points - best)
+    best[0], best[-1] = points[0], points[-1]
+    return best
+
+
 def _rounded(corners, radius):
     """The polyline `corners` ((n, 3)) with every corner turned in an arc of `radius` (shorter where a piece
     beside it is short: an arc takes at most 0.45 of each), as points no more than ARC degrees of turn apart.
@@ -240,15 +297,29 @@ def trace(solid, fixed, start, voxel, size=0.0, least=0.0, cancel=None, inward=N
     step()
     lines = skeleton & ~fixed
     positions, anchored, chains = _chains(lines, skeleton & fixed)
-    # every line sample's share of the members' material: the free samples nearest it
+    # how far each sample is from the fixed bodies, mm (none: no fixed body)
+    off = ndimage.distance_transform_edt(~fixed) * voxel if fixed.any() else None
+    # every line sample's share of the members' material: the free samples nearest it, but not those nearer a fixed
+    # body than the line and farther from the line than twice the member's half thickness there. The collar the
+    # optimizer leaves round a boss, wrapped round it, has no line of its own: counted to the members leaving the
+    # boss (768 mm2 at a line's end sample, 30 along it), and smoothed along them, it made the bolted bracket's
+    # bars at Keep 25% 15-39 mm wide beside bars of 7, lofted into the others as twisted sheets with fins, and
+    # every bar ending at a ring half again as wide as its member. What lies within that reach of the line is
+    # the member widening into its boss, which it keeps
     free = solid & ~fixed
     number = counts = None
     if lines.any() and free.any():
         number = np.full(solid.shape, -1, dtype=np.int32)
         number[lines] = np.arange(int(lines.sum()))
-        nearest = ndimage.distance_transform_edt(~lines, return_distances=False, return_indices=True)
-        counts = np.bincount(number[tuple(nearest)][free], minlength=int(lines.sum())).astype(float)
-        del nearest
+        far, nearest = ndimage.distance_transform_edt(~lines, return_distances=True, return_indices=True)
+        if off is None:
+            own = free
+        else:
+            half = ndimage.distance_transform_edt(solid)[tuple(nearest)]      # (at the nearest line sample)
+            own = free & ((far * voxel <= off) | (far <= 2.0 * half))
+            del half
+        counts = np.bincount(number[tuple(nearest)][own], minlength=int(lines.sum())).astype(float)
+        del nearest, far, own
     spans = None
     if normal is not None and counts is not None:
         # how thick the member is through each line sample: the free samples in a row along the normal
@@ -397,15 +468,17 @@ def trace(solid, fixed, start, voxel, size=0.0, least=0.0, cancel=None, inward=N
         follow_joints(br)
         points, area = br["points"], br["area"]
         if follow:
-            if len(points) > 4:      # the centre line without the samples' steps, its ends where they are
-                points = _smooth_line(points, SMOOTH)
+            sigma = max(SMOOTH, FOLLOW_SMOOTH * gauge(br) / voxel)
+            if len(points) > 4:      # the centre line without the samples' steps, its ends where they are, then a
+                # fair line through it (fitted to the traced line itself it followed the samples' steps: more turns)
+                points = _fair_line(_smooth_line(points, sigma), FAIR_FIT * gauge(br), FAIR_HOLD * gauge(br))
             if size > 0:
                 widths = np.full(len(points), float(size))
             else:                    # as wide as the member is there, the samples' steps evened out
-                even = lambda v: ndimage.gaussian_filter1d(np.asarray(v, dtype=np.float64), SMOOTH, mode="nearest")
+                even = lambda v: ndimage.gaussian_filter1d(np.asarray(v, dtype=np.float64), sigma, mode="nearest")
                 widths = wide(even(area), even(br["span"]) if spans is not None else None)
                 widths = np.clip(widths, max(float(least), voxel), max(WIDEST * float(np.median(widths)), voxel))
-                widths = even(widths)
+                widths = ndimage.gaussian_filter1d(widths, max(sigma, FOLLOW_WIDTH * gauge(br) / voxel), mode="nearest")
             keep = _simplify(np.column_stack([points, widths]), CURVE * gauge(br))
         else:   # straight pieces, and where two of them meet the line turns in an arc
             corners = _rounded(points[_simplify(points, STRAIGHT * gauge(br))], ROUND * width(br))
@@ -762,6 +835,174 @@ def lofts(a, b, normal, width, width_b, thick, branch, joints, edge=0.0):
     return SimpleNamespace(curves=curves, joints=places, **made)
 
 
+NODE_OUT = 0.5   # x a member's larger side: a joint's node (`square_tubes`) reaches this far along each of its bars
+TUBE_TURN = 1.5  # degrees: a tube's line turns at most this much from one section to the next
+
+
+def _smooth_run(points, wide, tall, n):
+    """A member's line through `points` as a smooth curve (the pipes' cubic Hermite spline, `pipe._tangents`), cut
+    where it has turned TUBE_TURN degrees, its width, thickness and normal going evenly along each span (as straight
+    pieces a curved bar showed a band at every corner)."""
+    from ..pipe import _hermite, _tangents
+    t = _tangents(points)
+    out = [(points[:1], wide[:1], tall[:1], n[:1])]
+    for i in range(len(points) - 1):
+        chord = float(np.linalg.norm(points[i + 1] - points[i]))
+        turn = math.degrees(math.acos(float(np.clip(t[i] @ t[i + 1], -1.0, 1.0))))
+        s = np.linspace(0.0, 1.0, max(1, math.ceil(turn / TUBE_TURN)) + 1)[1:]
+        out.append((_hermite(points[i], points[i + 1], t[i] * chord, t[i + 1] * chord, s),
+                    wide[i] + (wide[i + 1] - wide[i]) * s, tall[i] + (tall[i + 1] - tall[i]) * s,
+                    n[i] * (1.0 - s)[:, None] + n[i + 1] * s[:, None]))
+    return [np.concatenate(part) for part in zip(*out)]
+
+
+def square_tubes(a, b, normal, width, width_b, thick, member, joints, out=NODE_OUT, smooth=True):
+    """The bars as closed triangle meshes, for PicoGK (`nodes_fea._bars`, Joints PicoGK): each member a
+    straight-sided tube along its pieces, its section a rectangle `width` across in its plane (`width_b` at a
+    piece's end) and `thick` along its `normal`, turned at every corner of its line to the mean of the two pieces'
+    directions, its ends flat; `smooth`: along a smooth curve through the pieces' ends (`_smooth_run`). And a node
+    per joint (`joints`: lists of (member, 0 its start / 1 its end), as for `lofts`): the convex hull of its bars'
+    end sections and of the same sections `out` x the bar's larger side along it, so that no bar's corner stands out
+    of the joint. A member whose pieces do not run end to end is a tube per run. Returns [(vertices (n, 3),
+    triangles (m, 3))], each closed and turned outwards."""
+    from scipy.spatial import ConvexHull
+
+    def unit(v):
+        return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
+    corners = np.array([(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)])
+    S = len(corners)
+    meshes, ends = [], {}
+    for m in np.unique(member):
+        of = np.flatnonzero(member == m)
+        side = float(np.median(np.maximum(0.5 * (width[of] + width_b[of]), thick[of])))
+        runs = np.split(of, np.flatnonzero(np.linalg.norm(b[of[:-1]] - a[of[1:]], axis=1) > 1e-6) + 1)
+        for r, run in enumerate(runs):
+            points = np.vstack([a[run], b[run[-1]][None]])
+            wide = np.r_[width[run[0]], 0.5 * (width_b[run[:-1]] + width[run[1:]]), width_b[run[-1]]]
+            tall = np.r_[thick[run[0]], 0.5 * (thick[run[:-1]] + thick[run[1:]]), thick[run[-1]]]
+            n = normal[run] * np.where(normal[run] @ normal[run[0]] < 0, -1.0, 1.0)[:, None]
+            n = np.vstack([n[:1], n[:-1] + n[1:], n[-1:]])
+            if smooth and len(points) > 2:
+                points, wide, tall, n = _smooth_run(points, wide, tall, n)
+            ways = unit(np.diff(points, axis=0))
+            along = unit(np.vstack([ways[:1], ways[:-1] + ways[1:], ways[-1:]]))
+            n = n - (n * along).sum(axis=1, keepdims=True) * along
+            flat = np.linalg.norm(n, axis=1) < 1e-6      # (a normal along the line: any square to it)
+            if flat.any():
+                any_ = np.where(np.abs(along[flat, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+                n[flat] = np.cross(along[flat], any_)
+            n = unit(n)
+            across = np.cross(n, along)
+            rings = (points[:, None] + 0.5 * wide[:, None, None] * corners[None, :, :1] * across[:, None]
+                     + 0.5 * tall[:, None, None] * corners[None, :, 1:] * n[:, None])
+            i = np.arange(S)
+            quads = np.stack([i, (i + 1) % S, S + (i + 1) % S, S + i], axis=1)
+            quads = (quads[None] + S * np.arange(len(points) - 1)[:, None, None]).reshape(-1, 4)
+            last = S * (len(points) - 1)
+            fan = np.arange(1, S - 1)
+            triangles = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]],
+                                        np.stack([np.zeros_like(fan), fan + 1, fan], axis=1),
+                                        np.stack([last + 0 * fan, last + fan, last + fan + 1], axis=1)])
+            meshes.append((rings.reshape(-1, 3), triangles))
+            if r == 0:
+                ends[(int(m), 0)] = (rings[0], rings[0] + out * side * along[0])
+            if r == len(runs) - 1:
+                ends[(int(m), 1)] = (rings[-1], rings[-1] - out * side * along[-1])
+    for joint in joints:
+        found = [np.vstack(ends[(int(m), int(e))]) for m, e in joint if (int(m), int(e)) in ends]
+        if len(found) < 2:
+            continue
+        points = np.vstack(found)
+        try:
+            hull = ConvexHull(points)
+        except Exception:      # (flat: no node, the closing still joins the bars)
+            continue
+        triangles = hull.simplices.copy()
+        middle = points[hull.vertices].mean(axis=0)
+        p = points[triangles]
+        inward = (np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]) * (p[:, 0] - middle)).sum(axis=1) < 0
+        triangles[inward] = triangles[inward][:, ::-1]
+        used = np.unique(triangles)
+        meshes.append((points[used], np.searchsorted(used, triangles)))
+    return meshes
+
+
+MEMBER_TURN = 6.0   # degrees: a member curve's spans turn at most this much each (the nearest-point steps start in a span's middle)
+
+
+def member_curves(a, b, normal, width, width_b, thick, member, flat_a=None, flat_b=None):
+    """Members drawn as smooth curves instead of straight pieces (a bar that follows its member, in a free part):
+    every chain of pieces of one member becomes cubic Beziers through the pieces' ends, one per piece, which share
+    their tangent (the halving of the two pieces' directions; a member's own ends keep their piece's direction,
+    so a loft that leaves the piece there still leaves the curve along it), their faces' normal (the two pieces'
+    mean) and their width where they meet. As pieces, a few degrees between them showed every one as a facet,
+    and where the line left a piece's plane its round end stood out of the next piece's face as an arc. A member's
+    end that no loft takes over (`flat_a` / `flat_b` not set: in a boss, or free) keeps its piece and round end, and
+    the curves leave that piece along its line (a square curve end there was cut by the part's face to a ragged
+    plate). The curves meet each other, the lofts and the kept pieces on their end planes (`closed`: run on past
+    their ends as a loft does, they stood out of the next curve's bend, a band across the bar). Returns
+    the curves (as `lofts` makes them, for `body`) and which pieces they replace (bool (n,))."""
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    member = np.asarray(member)
+    unit = lambda v: v / max(float(np.linalg.norm(v)), 1e-12)
+    curves, used = [], np.zeros(len(a), dtype=bool)
+    fine = np.linspace(0.0, 1.0, 129)
+    for m in dict.fromkeys(member.tolist()):
+        of = np.flatnonzero(member == m)
+        if len(of) > 1 and not np.allclose(b[of[:-1]], a[of[1:]], atol=1e-6):
+            continue      # (not one chain)
+        ways = np.array([unit(b[i] - a[i]) for i in of])
+        if len(of) > 1 and float(np.min(np.sum(ways[:-1] * ways[1:], axis=1))) < 0.5:
+            continue      # (a corner sharper than 60 degrees: left as pieces)
+        head = int(flat_a is not None and not flat_a[of[0]])
+        tail = int(flat_b is not None and not flat_b[of[-1]])
+        if len(of) - head - tail < 1:
+            continue
+        points = np.concatenate([a[of[:1]], b[of]])
+        tangent = np.concatenate([ways[:1], np.reshape([unit(ways[k] + ways[k + 1]) for k in range(len(of) - 1)], (-1, 3)),
+                                  ways[-1:]])
+        normals = [np.asarray(normal[i], dtype=np.float64) for i in of]
+        for k in range(1, len(normals)):
+            if float(normals[k] @ normals[k - 1]) < 0:
+                normals[k] = -normals[k]
+        square = lambda v, t: unit(v - (v @ t) * t)
+        at_point = [square(normals[0], tangent[0])] + [square(normals[k] + normals[k + 1], tangent[k + 1])
+                                                       for k in range(len(of) - 1)] + [square(normals[-1], tangent[-1])]
+        wide = np.concatenate([[width[of[0]]], 0.5 * (np.asarray(width_b)[of[:-1]] + np.asarray(width)[of[1:]]),
+                               [np.asarray(width_b)[of[-1]]]])
+        if head:      # (the curves leave a kept piece along it, with its faces)
+            tangent[1], at_point[1] = ways[0], square(normals[0], ways[0])
+        if tail:
+            tangent[-2], at_point[-2] = ways[-1], square(normals[-1], ways[-1])
+        for k, i in enumerate(of):
+            if (head and k == 0) or (tail and k == len(of) - 1):
+                continue
+            p0, p3, t0, t3 = points[k], points[k + 1], tangent[k], tangent[k + 1]
+            chord = float(np.linalg.norm(p3 - p0))
+            turn = math.degrees(math.acos(float(np.clip(t0 @ t3, -1.0, 1.0))))
+            handle = chord / (3.0 * max(math.cos(math.radians(0.25 * turn)) ** 2, 0.3))
+            ctrl = np.array([p0, p0 + handle * t0, p3 - handle * t3, p3])
+
+            def point(s):
+                r = 1.0 - s
+                return r ** 3 * ctrl[0] + 3 * r * r * s * ctrl[1] + 3 * r * s * s * ctrl[2] + s ** 3 * ctrl[3]
+
+            def way(s):
+                r = 1.0 - s
+                return unit(3 * r * r * (ctrl[1] - ctrl[0]) + 6 * r * s * (ctrl[2] - ctrl[1]) + 3 * s * s * (ctrl[3] - ctrl[2]))
+            n0, n3 = at_point[k], at_point[k + 1]
+            twist = math.degrees(math.acos(float(np.clip(n0 @ n3, -1.0, 1.0))))
+            count = int(np.clip(math.ceil(max(turn, twist) / MEMBER_TURN), 2, 16))
+            tau = np.linspace(0.0, 1.0, count + 1)
+            frames = np.array([square((1.0 - s) * n0 + s * n3, way(s)) for s in tau])
+            curves.append(SimpleNamespace(ctrl=ctrl, tau=tau, normal=frames, width=np.array([wide[k], wide[k + 1]]),
+                                          thick=np.array([thick[i], thick[i]]), shift=np.zeros(2), joint=None, hull=None,
+                                          faces=None, free=False, closed=(True, True), even=True,
+                                          points=np.array([point(float(s)) for s in fine])))
+            used[i] = True
+    return curves, used
+
+
 def flow(values, voxel, time, sharp, hold=None, cancel=None, ridge=None, shallow=None):
     """`values` (negative inside, about the distance near their zero surface, samples `voxel` mm apart, smooth)
     with that surface moved outwards, material added, for `time` mm2 by what tells a defect from a shape that is
@@ -1013,7 +1254,7 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
     and lofts (the second smallest of their values), for `fills`: where it is near the body's surface and turned
     from it, two meet at an angle."""
     a, b = np.ascontiguousarray(a, dtype=np.float64).reshape(-1, 3), np.ascontiguousarray(b, dtype=np.float64).reshape(-1, 3)
-    if not len(a):
+    if not len(a) and not len(curves):
         raise ValueError("no bars")
     spread = lambda v: np.ascontiguousarray(np.broadcast_to(v, (len(a),)), dtype=np.float64)
     width, thick = spread(width), spread(thick)
@@ -1070,12 +1311,12 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
         lofts_.append((ctrl, tau, np.asarray(curve.normal, dtype=np.float64), np.asarray(curve.width, dtype=np.float64),
                        np.asarray(curve.thick, dtype=np.float64), spans, fine.min(axis=0) - out_, fine.max(axis=0) + out_, shift,
                        getattr(curve, "joint", None), getattr(curve, "hull", None), getattr(curve, "faces", None),
-                       bool(getattr(curve, "free", False))))
+                       bool(getattr(curve, "free", False)), tuple(getattr(curve, "closed", (False, False))), bool(getattr(curve, "even", False))))
     groups = [np.flatnonzero(member == m) for m in dict.fromkeys(member.tolist())]   # (in order of appearance)
-    if np.ptp(blends) > 0:   # widest first (the order of appearance where they are as wide)
+    if len(blends) and np.ptp(blends) > 0:   # widest first (the order of appearance where they are as wide)
         groups.sort(key=lambda pieces: -float(np.mean(0.5 * (width[pieces] + width_b[pieces]))))
     own_blend = [float(blends[pieces].mean()) for pieces in groups]
-    blend = max(own_blend)
+    blend = max(own_blend, default=0.0)
     layers = [[k for k, pieces in enumerate(groups) if layer[pieces[0]] == which] for which in dict.fromkeys(layer.tolist())]
     knots = np.zeros((0, 3)) if knots is None else np.ascontiguousarray(knots, dtype=np.float64).reshape(-1, 3)
     several = lambda v: np.ascontiguousarray(np.broadcast_to(v, (len(knots),)), dtype=np.float64)
@@ -1226,7 +1467,7 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
             region = whole[place]
             behind(place, out)
             region[...] = joined(region, out, None if soften is None else soften[place])
-        def loft_values(ctrl, tau, frames, wide_, tall_, spans, low, high, shift, origin, top):
+        def loft_values(ctrl, tau, frames, wide_, tall_, spans, low, high, shift, origin, top, closed=(False, False), even=False):
             """A loft's outline (on the prisms taller than it), its slab, and its outline alone (how far a sample
             lies beside it, whatever its height), on the samples origin..top."""
             shape = tuple(int(n) for n in top - origin)
@@ -1299,7 +1540,8 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
                 if shift[0]:
                     up = up - np.float32(shift[0]) * bump
                 rho = xp.abs(rho - np.float32(shift[1]) * bump) if shift[1] else xp.abs(rho)
-                ease = ease * ease * (three - two * ease)
+                if not even:     # (a member's curves: the width goes evenly, eased it stood still at every curve's ends: terraces)
+                    ease = ease * ease * (three - two * ease)
                 tall = np.float32(tall_[0]) + np.float32(tall_[-1] - tall_[0]) * ease
                 half_ = np.float32(0.5) * (np.float32(wide_[0]) + np.float32(wide_[-1] - wide_[0]) * ease)
                 if len(wide_) > 2:
@@ -1315,8 +1557,10 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
                 # across the inside of the bend
                 over = np.float32(LOFT_OVER * min(float(wide_.min()), float(tall_.min())))
                 mine = xp.abs(along) <= over
-                for end, own_end in (((t <= np.float32(t_lo)) & (along < 0), s == 0),
-                                     ((t >= np.float32(t_hi)) & (along > 0), s == len(spans) - 1)):
+                # (an end `closed` meets the next curve of its member on their common end plane, with the same
+                # section: run on past it, it stood out of the next curve's bend, a band across the bar)
+                for end, own_end in (((t <= np.float32(t_lo)) & (along < 0), s == 0 and not closed[0]),
+                                     ((t >= np.float32(t_hi)) & (along > 0), s == len(spans) - 1 and not closed[1])):
                     if not own_end:
                         mine &= ~end
                 del up, rho, ease, half_, along, t, end
@@ -1355,7 +1599,7 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
             outline = xp.full(shape, far + k, dtype=xp.float32)
             alone = xp.full(shape, far + k + np.float32(1.0), dtype=xp.float32)
             for loft, (first, last) in members_:
-                sides, faces, beside = loft_values(*loft[:6], *loft[6:9], first, last)
+                sides, faces, beside = loft_values(*loft[:6], *loft[6:9], first, last, *loft[13:15])
                 box = tuple(slice(int(first[d] - origin[d]), int(last[d] - origin[d])) for d in range(3))
                 if loft[12]:
                     block = alone[box]
@@ -1413,14 +1657,14 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
                 out = joint_faces(members_, faced, origin, top)
             elif hull is None:
                 (loft, (first, last)), = members_
-                sides, faces, _ = loft_values(*loft[:6], *loft[6:9], first, last)
+                sides, faces, _ = loft_values(*loft[:6], *loft[6:9], first, last, *loft[13:15])
                 out = rims(sides, faces)
                 del sides, faces
             else:
                 shape = tuple(int(n) for n in top - origin)
                 outline = xp.full(shape, far + k, dtype=xp.float32)
                 for loft, (first, last) in members_:
-                    _, _, beside = loft_values(*loft[:6], *loft[6:9], first, last)
+                    _, _, beside = loft_values(*loft[:6], *loft[6:9], first, last, *loft[13:15])
                     box = tuple(slice(int(first[d] - origin[d]), int(last[d] - origin[d])) for d in range(3))
                     block = outline[box]
                     xp.minimum(block, beside, out=block)
@@ -1456,8 +1700,8 @@ def body(a, b, normal, width, thick, blend=0.0, edge=0.0, edge_shape="round", re
             return xp.minimum(second, far).astype(xp.float32)
         return xp.minimum(whole, far).astype(xp.float32)
 
-    bounds = np.array([np.min([lo.min(axis=0)] + [loft[6] for loft in lofts_], axis=0),
-                       np.max([hi.max(axis=0)] + [loft[7] for loft in lofts_], axis=0)])
+    bounds = np.array([np.min(list(lo) + [loft[6] for loft in lofts_], axis=0),
+                       np.max(list(hi) + [loft[7] for loft in lofts_], axis=0)])
     numbers = hashlib.sha1(b"".join(np.ascontiguousarray(v).tobytes()
                                     for v in [a, b, normal, width, width_b, thick, thick_b, twist, mitre_a, mitre_b, member, blends, layer, knots, knot_size,
                                               knot_blend, knot_reach, knot_axis, knot_span]
