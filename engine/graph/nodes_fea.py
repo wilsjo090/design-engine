@@ -730,32 +730,45 @@ BAR_PAST = 0.3   # mm: ... and its inner face this far past the hollow's, which 
 PICOGK_SIDE = 16  # Joints PicoGK: the thinnest bar's smaller side is this many of PicoGK's voxels (bolted bracket 0.26 mm) ...
 PICOGK_VOXEL = (0.1, 1.0)    # mm: ... at least and at most
 PICOGK_TOLERANCE = 0.04      # x the voxel: PicoGK's mesh is reduced within this (`meshing.reduce`)
+ROOM_REACH = 60.0  # mm: Section round, how far `_bars`' room looks for the design space's far face
 PICOGK_VERSION = 2           # (in the key of the meshes kept on the SSD: raise it when they change)
 
 
-def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, edge):
-    """Joints PicoGK: the bars as straight-sided tubes and a convex node per joint (`B.square_tubes`), made voxels by
-    PicoGK, joined and every inside corner rounded by `radius` mm (a closing, `picogk.closed_mesh`), as the distance
-    to that mesh (exact `FILLET_SIZE` x the radius + `edge` + 1 mm out, as far as the bosses' blend and the edges
+def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, edge, edge_shape="round",
+                 section="square", room=None):
+    """Joints PicoGK: the bars as straight-sided tubes and a convex node per joint (`B.square_tubes`), their edges
+    broken by `edge` mm as `edge_shape` (Edges), or with `section` round as round beams of the same area
+    (`B.round_beams`, PicoGK's Lattice), made voxels by PicoGK, joined and every inside corner rounded by `radius`
+    mm (a closing, `picogk.closed_mesh`), as the distance
+    to that mesh; `room(points)` says how thick the design space is round the round beams (`B.round_beams`) (exact `FILLET_SIZE` x the radius + `edge` + 1 mm out, as far as the bosses' blend and the edges
     read it). The mesh is kept on the SSD by what it is made of."""
     import hashlib
     import trimesh
     from .. import meshing, picogk
     from ..fea import bars as B
     side = float(min(np.min(np.minimum(width, width_b)), np.min(thick)))
+    beams = B.round_beams(a, b, normal, width, width_b, thick, member, room=room) if section == "round" else None
+    if beams is not None and len(beams):     # (the thinnest beam's diameter)
+        side = 2.0 * float(beams[:, 6:].min())
     voxel = float(np.clip(side / PICOGK_SIDE, *PICOGK_VOXEL))
-    digest = hashlib.sha1(repr((PICOGK_VERSION, B.VERSION, B.NODE_OUT, B.TUBE_TURN, picogk.VERSION, voxel, float(radius),
-                                PICOGK_TOLERANCE, [sorted(j) for j in joints])).encode())
-    for array in (a, b, normal, width, width_b, thick, member):
+    digest = hashlib.sha1(repr((PICOGK_VERSION, B.VERSION, B.NODE_OUT, B.TUBE_TURN, B.TUBE_ROUND, picogk.VERSION, voxel,
+                                float(radius), float(edge), str(edge_shape), PICOGK_TOLERANCE, str(section),
+                                [sorted(j) for j in joints])).encode())
+    for array in (a, b, normal, width, width_b, thick, member) + ((beams,) if beams is not None else ()):
         digest.update(np.ascontiguousarray(array, dtype=np.float64).tobytes())
     key = ("picogk bars", digest.hexdigest())
     store = ARRAY_CACHE.disk
     vertices, triangles = store.load((*key, "vertices")), store.load((*key, "triangles"))
     if vertices is None or triangles is None:
-        meshes = B.square_tubes(a, b, normal, width, width_b, thick, member, joints)
-        report_progress(0, 2, f"PicoGK: joining {len(meshes)} bars and joints")
+        if section == "round":
+            meshes = []
+            report_progress(0, 2, f"PicoGK: joining {len(np.unique(member))} round bars")
+        else:
+            meshes = B.square_tubes(a, b, normal, width, width_b, thick, member, joints, edge=float(edge),
+                                    edge_shape=edge_shape)
+            report_progress(0, 2, f"PicoGK: joining {len(meshes)} bars and joints")
         try:
-            vertices, triangles = picogk.closed_mesh(meshes, voxel, float(radius), cancel=check_cancel)
+            vertices, triangles = picogk.closed_mesh(meshes, voxel, float(radius), cancel=check_cancel, beams=beams)
         except picogk.Missing as err:
             raise GraphError(f"Joints PicoGK: {err}") from err
         except RuntimeError as err:
@@ -769,7 +782,7 @@ def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, ed
 
 
 def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shape, mirror=(), follow=True,
-          joints="lofted"):
+          joints="lofted", section="square"):
     """Members as bars (`fea.bars`): the smoothed members `made` (`T.density_field`) traced into straight bars
     and drawn again: (the body, a note's numbers), or (None, why not): "none" when there is no member to
     trace, "loose" when the bars leave the part in more pieces than the members did (plates, which have no
@@ -785,7 +798,8 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
     are thicker than the walls, so that the design space and the hollow cut their two faces. `mirror`: (axis,
     mm) of Symmetry's planes: the bars are made mirror images across them (`bars.mirrored`). `joints`: "lofted"
     (a free part's joints lofts, `bars.lofts`; in walls blends in the wall's plane) or "PicoGK" (straight-sided
-    bars and a convex node per joint, every inside corner rounded by the middle fillet, `_picogk_bars`)."""
+    bars and a convex node per joint, every inside corner rounded by the middle fillet, `_picogk_bars`); with it
+    `section` square or round (round beams of the same area)."""
     from ..fea import bars as B
     values = made.values[::2, ::2, ::2]
     voxel = 2.0 * float(made.voxel)
@@ -814,6 +828,32 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
         g = np.stack([at(d, points) for d in np.gradient(array, voxel)], axis=1)
         size_ = np.linalg.norm(g, axis=1, keepdims=True)
         return np.where(size_ > 1e-6, g / np.maximum(size_, 1e-6), 0.0)
+
+    def room(points, ways):
+        """Section round (`B.round_beams`): (ahead, behind), how far the design space's faces lie from each point
+        along its way (unit) and against it: walked in half samples to where the distance turns positive, the
+        crossing found between the two samples (the distance itself is exact only near the faces: the middle of a
+        plate read a millimetre off); infinite outside the design space and in the bosses and Keep."""
+        points, ways = np.asarray(points, dtype=np.float64), np.asarray(ways, dtype=np.float64)
+        step = 0.5 * voxel
+        found = []
+        for sign in (1.0, -1.0):
+            gone, last = np.zeros(len(points)), at(inside, points)
+            going = last < 0
+            for _ in range(int(ROOM_REACH / step)):
+                if not going.any():
+                    break
+                there = at(inside, points + sign * (gone + step)[:, None] * ways)
+                out_ = going & (there >= 0)
+                gone[out_] += step * last[out_] / np.minimum(last[out_] - there[out_], -1e-9)
+                going &= ~out_
+                gone[going] += step
+                last = np.where(going, there, last)
+            found.append(gone)
+        # (outside the design space or in a boss or Keep: no limit, the fixed body is there anyway; measured as
+        # none, the bars at the eyes were flattened into tabs)
+        free = (at(inside, points) >= 0) | (at(depth, points) < 0)
+        return np.where(free, np.inf, found[0]), np.where(free, np.inf, found[1])
 
     # a joint held by a boss or Keep comes to rest in the body's middle nearest by: up the distance from the
     # body's surface (inside it) to its ridge, a boss's axis or the middle of a plate
@@ -1174,7 +1214,7 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
         flat_a=flat_a, flat_b=flat_b, curves=curves, fills=fills, seams=seams)
     if joints == "PicoGK":
         field = _picogk_bars(a, b, normal, width, width_b, thick, net.branch, meeting,
-                             float(np.median(radius)), edge)
+                             float(np.median(radius)), edge, edge_shape, section, room=room)
     else:
         field = drawn()
     if lofted and joints != "PicoGK" and BAR_FILL and made_.joints:
@@ -1205,7 +1245,7 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
 
 def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None, min_thickness=0.0, check=None,
             skin=2.0, trim=True, fillet=0.0, members=None, even=0.0, axis=None, edge=0.0, edge_shape="round",
-            members_as="optimized", bar_size=0.0, walls=0.0, mirror=(), bar_form="follow", bar_joints="lofted"):
+            members_as="optimized", bar_size=0.0, walls=0.0, mirror=(), bar_form="follow", bar_joints="lofted", bar_section="square"):
     """(body, density field, (note text, warnings) of its Static Analysis, that analysis' fields or
     None) of a saved state, kept for a few states. Members are at least the min thickness (automatic:
     MIN_MEMBER elements) after the smoothing, whatever it is. `check`: (conditions, material, detail)
@@ -1214,12 +1254,12 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
     the skin's bosses and Keep. `members(state)`: gives the members' field of a state saved without one
     (`T.members_field`), or None when it cannot. `even`: Even out (`T.even_out`, of the members only: not for a
     state without their field), `axis`: Extrude along's. `edge`: mm, the edges where the shape meets the
-    design space's faces rounded, or chamfered (`edge_shape`; `F.intersect_edged`). `bar_joints`: `_bars`' joints."""
+    design space's faces rounded, or chamfered (`edge_shape`; `F.intersect_edged`). `bar_joints`, `bar_section`: `_bars`' joints and section."""
     # (the material's strength is not in the topology key, but the safety factor needs it)
     base_key = (key, int(state["iteration"]), bool(state["done"]), str(state.get("level", "")), smoothing,
                 check[1].key if check else None, bool(trim) and check is not None, float(skin))
     memo_key = (*base_key, float(fillet), float(even), float(edge), str(edge_shape), str(members_as), float(bar_size),
-                str(bar_form), str(bar_joints))
+                str(bar_form), str(bar_joints), str(bar_section))
     if memo_key in _TOPO_RESULTS:
         _TOPO_RESULTS.move_to_end(memo_key)
         return _TOPO_RESULTS[memo_key]
@@ -1276,7 +1316,7 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
             # the members drawn again as bars along their centre lines, joined to the same bosses and Keep
             bars, about = _bars(made, body, avoid_body, fixed, bar_size, 0.0 if bar_size > 0 else thinnest, walls,
                                 float(fillet), float(edge), edge_shape, mirror, follow=bar_form == "follow",
-                                joints=bar_joints)
+                                joints=bar_joints, section=bar_section)
             if bars is not None:
                 out, made.metadata["bars"] = bars, about
             else:
@@ -1544,6 +1584,13 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                 "convex hull of its bars' ends), joined by LEAP 71's PicoGK kernel, which rounds every inside "
                 "corner by the bars' fillet (out by the radius and back in): crisp bars with clean fillets. It "
                 "needs PicoGK's runtime (python tools/get_picogk.py). Changing it does not optimize again."),
+       Port("bar_section", "text", "square", choices=["square", "round"], label="Section",
+            when={"members_as": ["bars"], "bar_joints": ["PicoGK"]},
+            doc="The bars' section with Joints PicoGK. square = straight-sided bars, their rims broken by Edges. "
+                "round = round bars of the same area (as much material; 5% less stiff in bending), tapering as "
+                "their members do, which meet at every joint as balls and are filleted there by Fillet: a "
+                "tubular, organic frame. Not with Walls (a wall's bars are strips of it). Changing it does not "
+                "optimize again."),
        Port("bar_size", "number", 0.0, label="Bar size", unit="mm", zero="auto", slider=(0, 12),
             when={"members_as": ["bars"]},
             doc="How wide every bar is, mm. 0 = as wide as the optimized member: its own section, along the "
@@ -1583,7 +1630,7 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
              smoothness=0.0, symmetry="none", coarse_start="yes", prefer_body=None, prefer_strength=0.5,
              dead_ends="remove", max_iterations=T.MAX_ITERATIONS, show="shape", max_section=0.0, extrude="none",
              fillet=0.0, even=T.EVEN, edge=0.0, edge_shape="round", walls=0.0, members_as="optimized",
-             bar_size=0.0, bar_form="follow", bar_joints="lofted"):
+             bar_size=0.0, bar_form="follow", bar_joints="lofted", bar_section="square"):
     """The stiffest shape for a given mass: keeps Keep % of the design space where the loads need it.
     Press Optimize on the node (it takes a while; the shape grows in the 3D view, Stop keeps the
     shape so far). Previews show the last result for these settings."""
@@ -1638,6 +1685,11 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
         raise GraphError("bar form must be follow or straight")
     if bar_joints not in ("lofted", "PicoGK"):
         raise GraphError("joints must be lofted or PicoGK")
+    if bar_section not in ("square", "round"):
+        raise GraphError("section must be square or round")
+    if members_as == "bars" and bar_joints == "PicoGK" and bar_section == "round" and walls > 0:
+        raise GraphError("Section round is not for Walls: a wall's bars are strips of the wall. Use square, or "
+                         "Walls 0")
     if walls > 0:   # (an Avoid body like any other: in the topology key through its own)
         hollow = _hollow(space, float(walls), keep_body, conditions, float(skin), float(min_thickness))
         avoid_body = hollow if avoid_body is None else F.union(avoid_body, hollow)
@@ -1704,6 +1756,7 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
                                                     edge=float(edge), edge_shape=edge_shape,
                                                     members_as=members_as, bar_size=float(bar_size),
                                                     walls=float(walls), bar_form=bar_form, bar_joints=bar_joints,
+                                                    bar_section=bar_section if bar_joints == "PicoGK" else "square",
                                                     mirror=[(a, 0.5 * float(body.bounds[0][a] + body.bounds[1][a]))
                                                             for a in T.mirror_axes(symmetry)])
     history = np.asarray(state["history"]).reshape(-1, 4)

@@ -2,8 +2,9 @@
 (picogk.26.dll and tbb12.dll from the PicoGK 2.4.0 NuGet package, `tools/get_picogk.py`) called with ctypes.
 
 Used by Topology Optimization's Members as bars, Joints PicoGK (`nodes_fea._bars`): closed meshes (straight-sided
-bars and the convex nodes where they meet) made voxels, joined, every inside corner rounded by a radius (PicoGK's
-DoubleOffset: out by the radius, then in, a closing) and turned into a triangle mesh again.
+bars and the convex nodes where they meet) and round beams (PicoGK's Lattice: a cone between two balls of their own
+radii, Section round) made voxels, joined, every inside corner rounded by a radius (PicoGK's DoubleOffset: out by the
+radius, then in, a closing) and turned into a triangle mesh again.
 
 The runtime runs in a process of its own (this file run with -I): a fault in it ends that process, not the engine,
 Stop ends it at once (an offset cannot be stopped from inside), and the memory of its voxels is given back when it
@@ -38,17 +39,19 @@ def available():
     return all(os.path.isfile(os.path.join(folder(), name)) for name in FILES)
 
 
-def closed_mesh(meshes, voxel, radius, cancel=None):
-    """The union of closed triangle meshes [(vertices (n, 3), triangles (m, 3)), ...] as PicoGK voxels `voxel` mm
-    apart, its inside corners rounded by `radius` mm (a closing; 0: none), back as (vertices float64, triangles
-    int64) of a closed mesh. `cancel()` is called while it runs and may raise to stop it (the process is ended)."""
+def closed_mesh(meshes, voxel, radius, cancel=None, beams=None):
+    """The union of closed triangle meshes [(vertices (n, 3), triangles (m, 3)), ...] and of round `beams` ((k, 8):
+    end a, end b, radius at a, radius at b; round ends) as PicoGK voxels `voxel` mm apart, its inside corners rounded
+    by `radius` mm (a closing; 0: none), back as (vertices float64, triangles int64) of a closed mesh. `cancel()` is
+    called while it runs and may raise to stop it (the process is ended)."""
     if not available():
         raise Missing(f"PicoGK's runtime is not installed in {folder()}: run python tools/get_picogk.py (it downloads "
                       f"LEAP 71's PicoGK {VERSION} from nuget.org, 10 MB)")
     work = tempfile.mkdtemp(prefix="picogk-")
     job, out, log = (os.path.join(work, name) for name in ("job.npz", "out.npz", "log.txt"))
     try:
-        arrays = {"voxel": np.float64(voxel), "radius": np.float64(radius), "count": np.int64(len(meshes))}
+        arrays = {"voxel": np.float64(voxel), "radius": np.float64(radius), "count": np.int64(len(meshes)),
+                  "beams": np.ascontiguousarray(np.reshape([] if beams is None else beams, (-1, 8)), dtype=np.float64)}
         for i, (v, t) in enumerate(meshes):
             arrays[f"v{i}"] = np.ascontiguousarray(v, dtype=np.float64)
             arrays[f"t{i}"] = np.ascontiguousarray(t, dtype=np.int64)
@@ -116,7 +119,10 @@ def _runtime():
         "get_t": f("Mesh_GetTriangle", None, H, H, C.c_int, PT), "voxels": f("Voxels_hCreate", H, H),
         "vox_del": f("Voxels_Destroy", None, H, H), "add": f("Voxels_BoolAdd", None, H, H, H),
         "offset2": f("Voxels_DoubleOffset", None, H, H, C.c_float, C.c_float),
-        "render": f("Voxels_RenderMesh", None, H, H, H)}
+        "render": f("Voxels_RenderMesh", None, H, H, H), "lattice": f("Lattice_hCreate", H, H),
+        "lattice_del": f("Lattice_Destroy", None, H, H), "beam": f("Lattice_AddBeam", None, H, H, P3, P3, C.c_float,
+                                                                   C.c_float, C.c_bool),
+        "render_lattice": f("Voxels_RenderLattice", None, H, H, H)}
 
 
 def _main(job, out):
@@ -124,6 +130,7 @@ def _main(job, out):
     with np.load(job) as z:
         voxel, radius, count = float(z["voxel"]), float(z["radius"]), int(z["count"])
         meshes = [(z[f"v{i}"], z[f"t{i}"]) for i in range(count)]
+        beams = z["beams"] if "beams" in z.files else np.zeros((0, 8))
     lib = api["create"](voxel)
     total = api["voxels"](lib)
     for v, t in meshes:      # (each closed mesh on its own: overlapping shells in one mesh confuse its inside)
@@ -135,6 +142,16 @@ def _main(job, out):
         one = api["voxels"](lib)
         api["render"](lib, one, m)
         api["mesh_del"](lib, m)
+        api["add"](lib, total, one)
+        api["vox_del"](lib, one)
+    if len(beams):
+        lattice = api["lattice"](lib)
+        for x in beams:
+            api["beam"](lib, lattice, C.byref(V3(*map(float, x[:3]))), C.byref(V3(*map(float, x[3:6]))), float(x[6]),
+                        float(x[7]), True)
+        one = api["voxels"](lib)
+        api["render_lattice"](lib, one, lattice)
+        api["lattice_del"](lib, lattice)
         api["add"](lib, total, one)
         api["vox_del"](lib, one)
     if radius > 0:

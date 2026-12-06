@@ -618,6 +618,20 @@ def test_square_tubes_are_closed_and_a_joint_gets_a_node():
     assert np.abs(node[:, 2]).max() == pytest.approx(1.5)
 
 
+
+def test_square_tubes_take_the_edges_chamfer_or_round():
+    # Edges on PicoGK's bars: their own edges broken as the lofted bars' are (only the design space's cut had them)
+    a, b, normal, width, width_b, thick, member = _corner()
+    long = np.linalg.norm(b[2] - a[2])     # (the second member: one straight piece)
+    for shape, cut in (("chamfer", 4 * 0.5 * 0.8 ** 2), ("round", 4 * (1 - math.pi / 4) * 0.8 ** 2)):
+        vertices, triangles = B.square_tubes(a, b, normal, width, width_b, thick, member, [], edge=0.8,
+                                             edge_shape=shape)[1]
+        assert _closed(vertices, triangles) and _volume(vertices, triangles) > 0
+        assert _volume(vertices, triangles) == pytest.approx((4.0 * 3.0 - cut) * long, rel=0.01)
+    # never more than 0.45 of the smaller side: a 3 mm thick bar keeps a flat face
+    corners = B._section(np.array([4.0]), np.array([3.0]), 5.0, "chamfer")[0]
+    assert np.abs(corners[:, 1]).max() == pytest.approx(1.5) and np.ptp(corners[corners[:, 1] > 1.49, 0]) > 0.2
+
 def test_picogk_rounds_the_inside_corners_of_the_bars():
     from engine import picogk
     if not picogk.available():
@@ -666,9 +680,62 @@ def test_joints_picogk_draw_the_bars_as_one_rounded_mesh(monkeypatch):
     # between two struts, by the joint: filled by the node and the fillet
     between = 3.0 * np.array([math.cos(math.radians(60)), math.sin(math.radians(60)), 0.0])
     assert read(field, between) < 0.0
+    # Section round: the same struts as round bars, filled at the joint by their balls and the fillet
+    rounded, about = NF._bars(made, space, None, ends, 0.0, 2.0, 0.0, 1.5, 0.0, "round", joints="PicoGK",
+                              section="round")
+    assert rounded is not None and about.bars == 3 and rounded.key != field.key
+    assert read(rounded, (7.0, 0, 0)) < -1.0 and read(rounded, between) < 0.0 and read(rounded, (0.0, 0, 8.0)) > 4.0
     monkeypatch.setattr(picogk, "closed_mesh", lambda *a, **k: pytest.fail("PicoGK ran again"))
     again, _ = draw()
     assert again.key == field.key
+
+def test_round_beams_have_the_square_sections_area_and_follow_the_curve():
+    a, b, normal, width, width_b, thick, member = _corner()
+    beams = B.round_beams(a, b, normal, width, width_b, thick, member)
+    assert beams.shape[1] == 8
+    assert np.allclose(beams[:, 6:], math.sqrt(4.0 * 3.0 / math.pi))
+    first = beams[np.isclose(beams[:, :3], a[0]).all(axis=1)]
+    assert len(first) == 1 and len(beams) > 3          # the bent member: a run of short beams along its curve
+    run = beams[:-1]                                    # (the last beam is the second member's)
+    assert np.allclose(run[1:, :3], run[:-1, 3:6])     # end to end
+    assert np.allclose(beams[-1, :6], np.r_[a[2], b[2]])
+
+
+def test_a_round_bar_in_a_thin_plate_is_a_stadium_of_its_area_inside_it():
+    # a bar 6 x 6 mm square (round: 6.77 mm across) along a plate 4 mm thick (z), its line 0.5 mm off the middle:
+    # flattened to 4 - 2 x 0.1 mm, as wide as keeps the area, moved to the middle, every beam inside
+    a, b = np.array([[0.0, 0, 0.5]]), np.array([[40.0, 0, 0.5]])
+    plate = lambda points, ways: (np.where(ways[:, 2] > 0, 2.0 - points[:, 2], 2.0 + points[:, 2]) / np.maximum(np.abs(ways[:, 2]), 1e-9),
+                                  np.where(ways[:, 2] > 0, 2.0 + points[:, 2], 2.0 - points[:, 2]) / np.maximum(np.abs(ways[:, 2]), 1e-9))
+    beams = B.round_beams(a, b, np.array([[0.0, 0, 1]]), np.array([6.0]), np.array([6.0]), np.array([6.0]),
+                          np.array([0]), room=plate)
+    t = 2.0 * beams[:, 6]
+    assert np.allclose(t, 4.0 - 2 * B.ROUND_CLEAR)
+    assert np.allclose(beams[:, [2, 5]], 0.0, atol=1e-9)              # in the middle
+    across = np.ptp(beams[:, 1]) + t[0]                                 # the stadium's width
+    area = math.pi * t[0] ** 2 / 4 + (across - t[0]) * t[0]
+    assert area == pytest.approx(36.0, rel=1e-6)
+    assert np.diff(np.sort(np.unique(np.round(beams[:, 1], 9)))).max() <= B.ROUND_STEP * t[0] + 1e-9
+    # with room enough it stays round and where it was
+    roomy = B.round_beams(a, b, np.array([[0.0, 0, 1]]), np.array([6.0]), np.array([6.0]), np.array([6.0]),
+                          np.array([0]), room=lambda p, w: (np.full(len(p), np.inf), np.full(len(p), np.inf)))
+    assert len(roomy) == 1 and np.allclose(roomy[0, :6], np.r_[a[0], b[0]])
+
+
+def test_picogk_joins_round_beams_with_round_ends_and_rounds_their_corners():
+    from engine import picogk
+    if not picogk.available():
+        pytest.skip("PicoGK's runtime is not installed (tools/get_picogk.py)")
+    beams = np.array([[-30.0, 0, 0, 30, 0, 0, 2, 2], [0, -30, 0, 0, 30, 0, 2, 2]])
+    plain = picogk.closed_mesh([], 0.2, 0.0, beams=beams)
+    rounded = picogk.closed_mesh([], 0.2, 1.5, beams=beams)
+    for vertices, triangles in (plain, rounded):
+        assert _closed(vertices, triangles) and _volume(vertices, triangles) > 0
+    one = math.pi * 2.0 ** 2 * 60.0 + 4.0 / 3.0 * math.pi * 2.0 ** 3      # a rod with round ends
+    assert _volume(*plain) == pytest.approx(2 * one - 16.0 / 3.0 * 2.0 ** 3, rel=0.02)   # less the crossing
+    assert np.ptp(plain[0][:, 0]) == pytest.approx(64.0, abs=0.1)
+    assert _volume(*rounded) > _volume(*plain) and np.ptp(rounded[0][:, 2]) == pytest.approx(4.0, abs=0.1)
+
 
 def test_a_bar_laid_in_its_plane_keeps_its_end_in_the_boss(monkeypatch):
     # a member waving in the plane z = 4 from one boss, then dipping into another whose middle lies 7 mm under that

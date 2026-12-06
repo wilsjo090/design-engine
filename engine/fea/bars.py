@@ -837,6 +837,7 @@ def lofts(a, b, normal, width, width_b, thick, branch, joints, edge=0.0):
 
 NODE_OUT = 0.5   # x a member's larger side: a joint's node (`square_tubes`) reaches this far along each of its bars
 TUBE_TURN = 1.5  # degrees: a tube's line turns at most this much from one section to the next
+TUBE_ROUND = 4   # pieces of a tube's rounded edge (Edges round), each corner of its section
 
 
 def _smooth_run(points, wide, tall, n):
@@ -856,11 +857,28 @@ def _smooth_run(points, wide, tall, n):
     return [np.concatenate(part) for part in zip(*out)]
 
 
-def square_tubes(a, b, normal, width, width_b, thick, member, joints, out=NODE_OUT, smooth=True):
+def _section(wide, tall, edge, shape):
+    """The corners of the tubes' sections ((rings, S, 2): across, along the normal), a rectangle `wide` x `tall`
+    per ring, turning one way, its edges broken by `edge` mm (at most 0.45 of its smaller side) as `shape`
+    (round: an arc of TUBE_ROUND pieces; chamfer: a flat cut, its legs `edge` long)."""
+    quarter = np.array([(1.0, -1.0, -90.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 90.0), (-1.0, -1.0, 180.0)])
+    half = np.stack([0.5 * np.asarray(wide, dtype=np.float64), 0.5 * np.asarray(tall, dtype=np.float64)], axis=1)
+    if edge <= 0:
+        return quarter[None, :, :2] * half[:, None]
+    e = np.minimum(float(edge), 0.9 * half.min(axis=1))[:, None, None]
+    steps = np.linspace(0.0, 90.0, (1 if shape == "chamfer" else TUBE_ROUND) + 1)
+    turn = np.radians((quarter[:, 2:] + steps[None]).reshape(-1))                       # (S,)
+    middle = np.repeat(quarter[:, :2], len(steps), axis=0)                             # (S, 2): the corner's signs
+    return middle[None] * (half[:, None] - e) + e * np.stack([np.cos(turn), np.sin(turn)], axis=1)[None]
+
+
+def square_tubes(a, b, normal, width, width_b, thick, member, joints, out=NODE_OUT, smooth=True, edge=0.0,
+                 edge_shape="round"):
     """The bars as closed triangle meshes, for PicoGK (`nodes_fea._bars`, Joints PicoGK): each member a
     straight-sided tube along its pieces, its section a rectangle `width` across in its plane (`width_b` at a
     piece's end) and `thick` along its `normal`, turned at every corner of its line to the mean of the two pieces'
-    directions, its ends flat; `smooth`: along a smooth curve through the pieces' ends (`_smooth_run`). And a node
+    directions, its ends flat, its edges broken by `edge` mm as `edge_shape` (Edges: round or chamfer, `_section`);
+    `smooth`: along a smooth curve through the pieces' ends (`_smooth_run`). And a node
     per joint (`joints`: lists of (member, 0 its start / 1 its end), as for `lofts`): the convex hull of its bars'
     end sections and of the same sections `out` x the bar's larger side along it, so that no bar's corner stands out
     of the joint. A member whose pieces do not run end to end is a tube per run. Returns [(vertices (n, 3),
@@ -869,8 +887,6 @@ def square_tubes(a, b, normal, width, width_b, thick, member, joints, out=NODE_O
 
     def unit(v):
         return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
-    corners = np.array([(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)])
-    S = len(corners)
     meshes, ends = [], {}
     for m in np.unique(member):
         of = np.flatnonzero(member == m)
@@ -893,8 +909,9 @@ def square_tubes(a, b, normal, width, width_b, thick, member, joints, out=NODE_O
                 n[flat] = np.cross(along[flat], any_)
             n = unit(n)
             across = np.cross(n, along)
-            rings = (points[:, None] + 0.5 * wide[:, None, None] * corners[None, :, :1] * across[:, None]
-                     + 0.5 * tall[:, None, None] * corners[None, :, 1:] * n[:, None])
+            corners = _section(wide, tall, edge, edge_shape)
+            S = corners.shape[1]
+            rings = points[:, None] + corners[:, :, :1] * across[:, None] + corners[:, :, 1:] * n[:, None]
             i = np.arange(S)
             quads = np.stack([i, (i + 1) % S, S + (i + 1) % S, S + i], axis=1)
             quads = (quads[None] + S * np.arange(len(points) - 1)[:, None, None]).reshape(-1, 4)
@@ -925,6 +942,83 @@ def square_tubes(a, b, normal, width, width_b, thick, member, joints, out=NODE_O
         used = np.unique(triangles)
         meshes.append((points[used], np.searchsorted(used, triangles)))
     return meshes
+
+
+ROUND_SPAN = 2.0   # x a round bar's radius: its section and place in the design space (`round_beams` room) evened out over this
+ROUND_CLEAR = 0.1  # mm: ... its surface this far inside the design space's faces
+ROUND_FLAT = 0.4   # ... flattened to at most this share of its round diameter
+ROUND_STEP = 0.25  # x a flattened bar's thickness: its beams side by side this far apart (the closing fills between them)
+
+
+def round_beams(a, b, normal, width, width_b, thick, member, smooth=True, room=None):
+    """The bars as round beams for PicoGK's Lattice (`nodes_fea._picogk_bars`, Section round): (k, 8) rows of end
+    a, end b, radius at a, radius at b, each a cone between two balls. A member is a run of beams along its pieces,
+    with `smooth` along the smooth curve through their ends (`_smooth_run`, cut where it has turned TUBE_TURN
+    degrees: the balls where the beams meet make it one smooth tube). Its section is round with the square one's
+    area (`width` x `thick`; `width_b` at a piece's end): as much material, as stiff along it and 5% less in bending.
+    The beams' round ends meet at the joints, so a joint needs no node of its own; the closing fills it.
+    `room(points, ways)` -> (ahead, behind): how far the design space's faces lie from each point along its way
+    (unit) and against it. A square bar is as thick as its member, which is as thick as the space where that is a
+    plate, and a round one of its area stuck out of both faces (the bolted bracket: 534 of 902 beams, 1.5 mm, cut
+    flat by the crop): there the section is a stadium as thick as the space along the bar's normal less
+    ROUND_CLEAR on each side (at least ROUND_FLAT of the diameter), as wide as keeps the area, made of beams side
+    by side ROUND_STEP x its thickness apart, and the bar moves off a face it would cross, along its normal and
+    across it. Thickness and moves are evened out along the bar over ROUND_SPAN x its radius (`_even`)."""
+    out = []
+    for m in np.unique(member):
+        of = np.flatnonzero(member == m)
+        for run in np.split(of, np.flatnonzero(np.linalg.norm(b[of[:-1]] - a[of[1:]], axis=1) > 1e-6) + 1):
+            points = np.vstack([a[run], b[run[-1]][None]])
+            wide = np.r_[width[run[0]], 0.5 * (width_b[run[:-1]] + width[run[1:]]), width_b[run[-1]]]
+            tall = np.r_[thick[run[0]], 0.5 * (thick[run[:-1]] + thick[run[1:]]), thick[run[-1]]]
+            n = normal[run] * np.where(normal[run] @ normal[run[0]] < 0, -1.0, 1.0)[:, None]
+            n = np.vstack([n[:1], n[:-1] + n[1:], n[-1:]])
+            if smooth and len(points) > 2:
+                points, wide, tall, n = _smooth_run(points, wide, tall, n)
+            d = 2.0 * np.sqrt(np.maximum(wide * tall, 1e-12) / math.pi)      # the round section's diameter
+            ways = np.diff(points, axis=0)
+            along = np.vstack([ways[:1], ways[:-1] + ways[1:], ways[-1:]])
+            along /= np.maximum(np.linalg.norm(along, axis=1, keepdims=True), 1e-9)
+            n = n - (n * along).sum(axis=1, keepdims=True) * along
+            size = np.linalg.norm(n, axis=1, keepdims=True)
+            n = np.where(size > 1e-6, n / np.maximum(size, 1e-6), 0.0)
+            across = np.cross(n, along)
+            t = d.copy()
+            if room is not None and np.all(size > 1e-6):
+                span = ROUND_SPAN * 0.5 * float(np.mean(d))
+                up, down = room(points, n)
+                t = _even(points, np.clip(up + down - 2.0 * ROUND_CLEAR, ROUND_FLAT * d, d), span, least=True)
+                half = 0.5 * t + ROUND_CLEAR
+                points = points + _even(points, np.clip(half - down, 0.0, None) - np.clip(half - up, 0.0, None),
+                                        span)[:, None] * n
+                half = 0.5 * (t + 0.25 * math.pi * (d * d - t * t) / t) + ROUND_CLEAR
+                right, left = room(points, across)
+                points = points + _even(points, np.clip(half - left, 0.0, None) - np.clip(half - right, 0.0, None),
+                                        span)[:, None] * across
+            # a stadium of the round one's area: t thick, t + extra wide (its sides half circles of diameter t)
+            extra = 0.25 * math.pi * (d * d - t * t) / t
+            count = int(math.ceil(float(np.max(extra / (ROUND_STEP * t))))) + 1 if np.any(extra > 1e-3) else 1
+            for f in np.linspace(-0.5, 0.5, count) if count > 1 else [0.0]:
+                line = points + (f * extra)[:, None] * across
+                out.append(np.column_stack([line[:-1], line[1:], 0.5 * t[:-1], 0.5 * t[1:]]))
+    return np.concatenate(out) if out else np.zeros((0, 8))
+
+
+def _even(points, values, span, least=None):
+    """`values` along a line (one per point, or (n, 3)) evened out over `span` mm of it by a Gaussian; `least`
+    True: first the least within `span` (what is evened out never exceeds what was there), False: the most."""
+    values = np.asarray(values, dtype=np.float64)
+    if len(points) < 3 or span <= 0:
+        return values
+    s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    apart = np.abs(s[:, None] - s[None])
+    if least is not None:
+        near_ = apart <= span
+        values = (np.where(near_, values[None], np.inf).min(axis=1) if least
+                  else np.where(near_, values[None], -np.inf).max(axis=1))
+    weight = np.exp(-(apart / (0.5 * span)) ** 2)
+    weight /= weight.sum(axis=1, keepdims=True)
+    return weight @ values
 
 
 MEMBER_TURN = 6.0   # degrees: a member curve's spans turn at most this much each (the nearest-point steps start in a span's middle)

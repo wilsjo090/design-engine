@@ -3866,3 +3866,56 @@ Editor recipe: safety 0.378, deflection 10.1 -> 10.0 mm. On the Keep 25% bracket
 back into their eyes (a square step beside each eye before), other ends under 1 mm: 0.448 -> 0.450, 8.70 -> 8.68 mm, 50.17 ->
 50.10 cm3. Tried first and taken out: a free end near a ring moved onto the hole's wall (`trace(latch=)`): that end was not
 free, so it changed nothing. The other two bracket recipes have no result saved for their settings: not run.
+
+More parts and cases (2026-12-06; Final previews through the editor's own run graph, `docs/organic_parts/picogk_cases_*.png`;
+safety factor / max deflection, lofted against PicoGK):
+
+| Part, case | lofted | PicoGK |
+|---|---|---|
+| bolted bracket Keep 13%, follow, auto size, Fillet 2.69 | 0.385 / 9.93 mm, 107 s | 0.378 / 10.0 mm, 36 s |
+| ... Fillet 0 / Fillet 5 | | 0.329 / 11.1 mm; 0.396 / 8.87 mm |
+| ... Edges 1.5 chamfer | 0.288 / 12.1 mm | 0.292 / 12.1 mm |
+| ... Edges 1 round | 0.341 / 10.5 mm | 0.313 / 10.5 mm |
+| ... Bar form straight, 7 mm | 0.119 / 128 mm | 0.105 / 136 mm |
+| hanger, Walls 6, Symmetry x, straight 7 mm, Fillet 5 | 8.3 / 0.401 mm, 34 s | 8.56 / 0.386 mm, 32 s |
+| extruded hanger, Members as bars (no free joint) | >10 / 0.037 mm, 28 s | >10 / 0.040 mm, 16 s |
+| wall bracket (`topo_wall_bracket`), bars | falls apart: the optimized shape shown | the same |
+
+PicoGK in Walls works (a node per wall; the hanger has one free joint of 4 bars). Straight 7 mm bars fail on the bracket
+whichever joints: its members need up to 12 mm. Found and fixed: Edges broke only the cut of the design space on PicoGK's bars,
+their own edges stayed sharp beside lofted bars' chamfers; the tubes' sections now take the Edges (`bars._section`: a chamfer
+with legs of Edges, or an arc of `TUBE_ROUND` pieces; at most 0.45 of the smaller side), and the nodes the same from them.
+
+
+### Round PicoGK bars (2026-12-06)
+
+PicoGK's own lattice tried first in scratch code (`docs/organic_parts/picogk_lattices_tried.png`): `Lattice_AddBeam` (a cone between two
+balls of their own radii, round ends), `Voxels_RenderLattice`; a BCC block of 4^3 cells, 1M triangles, in 0.4 s at 0.2 mm voxels (3 s
+with a closing of 1 mm for node fillets), graded and tapered beams, Voronoi edges, a sphere's shell with graded infill: all closed, one
+piece, turned outwards. A closing leaves pinholes in the webs it makes between struts that nearly touch. Reading PicoGK's mesh back vertex
+by vertex through ctypes takes longer than PicoGK itself (2-5 s for 1-2M triangles).
+
+Built: Joints PicoGK, Section round (`bar_section`; `bars.round_beams`, `picogk.closed_mesh(beams=)`): each member a run of beams along
+the square tubes' spline, the section round with the square one's area (as much material, 5% less stiff in bending), no node per joint
+(the beams' balls meet there; the closing fillets them), the voxel from the thinnest diameter. Not with Walls (a GraphError: a wall's bars
+are strips of it). The bolted bracket (`topo_wall_bracket_bolted-frame2.json`, Keep 13%, saved state, 0.3 mm mesh): square 0.378 / 10.0
+mm, 44.2 cm3; round 0.349 / 10.9 mm, 43.5 cm3, the node 52 s. Round bars poke out of the design space where the square ones' faces lay
+on it, and the crop leaves flat ovals there (a bar end beside the upper right eye).
+
+The flat cuts fixed (2026-12-06, `bars.round_beams(room=)`, `nodes_fea._bars` room). Measured on the finished meshes: the share of the
+bars' surface (outside the bosses and Keep) lying on the design space's faces, which is what the crop flattens: square 9.7%, round as
+laid 11.5%. The optimized members lie against the design space's faces, and a square bar is as thick as its member, a round one of its
+area is not. Tried and taken out: (1) each beam end moved in along the distance's slope until its ball cleared the faces: 8.8%, but the
+bars came out lumpy (point by point on a 0.67 mm distance grid) with new flats; (2) the moves evened out along the bar: 11.8%, the
+averaged directions pushed bars through other faces. Two things misled: the distance in a plate's middle is interpolated (exact within
+2 mm of a face only), so depths read up to a millimetre off and a check of "distance + radius" counted 534 of 902 beams out when the
+bars had room (the space is 10.8 mm thick along their normals, median, the round bars 6.2 mm); and near a plate's edges the slope
+points sideways. Built: the space measured by walking along the bar's normal and across it to where the distance turns positive (the
+crossing interpolated); where it is thinner than the bar plus 2 x `ROUND_CLEAR` (0.1 mm) the section is a stadium that thick (at
+least `ROUND_FLAT` 0.4 of the diameter) and as wide as keeps the area, beams side by side `ROUND_STEP` (0.25) x its thickness apart,
+which the closing fills between; the bar moves off a face it would cross, along its normal and across; thickness (least within the
+span first), moves and normal evened out over `ROUND_SPAN` (2) x the radius. Points outside the design space or in a boss or Keep
+have room without limit: measured as none, the bars at the eyes were flattened into tabs. Bracket: flats 8.2%, safety factor 0.427
+(square 0.378, round as laid 0.349), deflection 10.3 mm; the flat oval by the upper right eye is gone (`bracket_picogk_round.png`).
+Left: a flat stripe along the lower middle bar, where the square bar has it too, and the closing's pinhole in a web by the upper left
+eye. The bracket's check ran on the CPU (6 min instead of 1) whenever under 5.5 GB of the GPU were free.
