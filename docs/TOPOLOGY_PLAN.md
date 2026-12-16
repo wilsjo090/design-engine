@@ -353,6 +353,11 @@ are off with a note (`topology._room`), sheets and slender bars run on the GPU (
 Added 2026-11-07: **Max section** on Topology Optimization (a limit on members' cross-section area, in mm2): struts only
 limits thickness, so a plate just thin enough stayed. See FINDINGS.md, "Max section".
 
+Added 2026-12-16: **Optimize for** stiffness / strength on Topology Optimization. Strength is the lightest shape whose
+stress stays under the material's strength / Safety factor in every load case (`engine/fea/strength.py`: a stress
+P-norm with adjoints, MMA in `engine/fea/mma.py`). See FINDINGS.md, "Stress-based topology optimization, a prototype"
+and "Optimize for strength".
+
 Added 2026-10-15: a **torque** Load kind and an **Offset** for forces (a force acting away from
 its faces), both as a rigid-connection moment on the faces; dragged in the 3D view. See
 FINDINGS.md, "Torque and offset forces".

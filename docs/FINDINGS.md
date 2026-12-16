@@ -3886,6 +3886,53 @@ whichever joints: its members need up to 12 mm. Found and fixed: Edges broke onl
 their own edges stayed sharp beside lofted bars' chamfers; the tubes' sections now take the Edges (`bars._section`: a chamfer
 with legs of Edges, or an arc of `TUBE_ROUND` pieces; at most 0.45 of the smaller side), and the nodes the same from them.
 
+Other load cases on the bolted bracket (2026-12-06, `docs/organic_parts/picogk_cases_loads.png`; the leg's bolt holes held as
+before, everything else as the recipe, optimized at detail medium, Joints PicoGK, safety factor / max deflection):
+
+| Loads | medium: bars | medium: PicoGK | fine: bars | fine: PicoGK |
+|---|---|---|---|---|
+| the recipe's own | 27, 4.6-12 mm | 0.453 / 10.5 mm | 27, 4-12 mm | 0.378 / 10 mm |
+| table weight: 500 N -Z on each apron's two bolt holes | 28, 4-11 mm | 1.1 / 2.86 mm | 28, 4-12 mm | 0.875 / 2.73 mm |
+| sideways shove: 300 N +Y bearing on all four apron bolt holes | 38, 4-17 mm | 1.8 / 3.25 mm | 32, 4-14 mm | 1.29 / 4.11 mm |
+
+The weight gives a clean symmetric frame (a triangle from each apron's eyes down to a tie, legs to the leg's bolts); the shove a
+cage of bars in the front and back faces, whose convex nodes sit close together and show as facets (the closing rounds only the
+inside corners). Optimize 104-150 s, the body 25 s each. At detail fine (`docs/organic_parts/picogk_cases_loads_fine.png`;
+3.3M elements, 0.67 mm, 2.5 GB on the card) the same shapes, optimize 98-116 s on the GPU, the body 38-76 s; with a game
+holding 8 of the card's 12 GB it went to the CPU instead, which had not done 5 iterations of the fine level in 30 minutes.
+Fine reads the safety factor lower (weight 1.1 -> 0.875: its finer check finds 54.8 MPa where medium found less), and the
+shove's cage has fewer, narrower bars. Fine also shows bar ends the medium result had not
+(`docs/organic_parts/picogk_cases_ends_fine.png`): in the shove, a bar running down beside a leg's eye ends square a few mm
+past where it meets the eye, and one at a top apron eye stands out of the ring's face; at medium both bend into their eye
+with a fillet. Found and fixed (`docs/organic_parts/picogk_ends_fixed.png`): the trace leaves a held joint on the last
+free sample before its boss, and with a thin ring's sparse samples at fine detail that was 0.5 mm outside the ring,
+where `settle` climbed the distance inside the body, a flat 0 there: the joint stayed outside. The leg eye's bar then
+counted as ending in no boss, `BAR_ENDS_STAY` let it go, and laid in its plane whole its end moved 9 mm beside the
+ring. `nodes_fea._settler` climbs the signed distance (negative outside), so the joint walks in to the ring wall's
+middle: both bars at that eye now end 3.9 mm inside it and bend in with a fillet, and so do the shove's two top apron
+eyes and a leg eye under the table weight, whose bars stood against their rings with a step. Shove 1.29 / 3.91 mm
+(was 4.11), weight 0.875 / 2.70 mm; the recipe's own loads and the clevis are unchanged (within 0.3 mm), the
+hanger 8.5 / 0.366 mm (8.56 / 0.386 in the table above).
+
+Two other parts (2026-12-06, detail fine, Fillet 2, Joints PicoGK against lofted and the optimized shape; safety
+factor / max deflection):
+
+| Part | PicoGK | lofted | optimized shape |
+|---|---|---|---|
+| bolted wall bracket (`topo_wall_bracket_bolted`, a solid block, Keep 20%, Max thickness 4) | 136 bars, 0.924 / 0.974 mm, 139 s | falls apart: the shape shown | 0.352 / 2.26 mm |
+| clevis mount (drawn for the test: a base with 4 bolt holes held, a pin above in 4 load cases: up, 45 degrees either way, a sideways shove; Keep 12%, Max thickness 12, Symmetry x) | 4 bars, 0.601 / 1.79 mm, 63 s | 0.627 / 1.74 mm | 1.17 / 1.34 mm |
+
+The wall bracket (`docs/organic_parts/picogk_wall_bracket.png`) optimizes to a porous web of plates, not a truss.
+Lofted joints see that and show the shape; PicoGK's do not: the convex hulls of joints of up to 19 bars glue
+everything into one lumpy, faceted piece with 66% more material, so the "loose" check (pieces of the bars against
+the members') passes. PicoGK needs the same fallback: judge "loose" on the bars without their nodes, or refuse
+joints of more than a few bars. Not done yet.
+The clevis (`docs/organic_parts/picogk_clevis.png`) is four legs from the pin's boss to the bolts' bosses, no free
+joint, so PicoGK and lofted differ only in finish (lofted shows steps where its pieces meet). Both are half as
+strong as the shape: each leg's last few mm bend sharply down into its bolt boss (the end kept in the boss,
+`BAR_ENDS_STAY`, bent within `bars.BEND` x the width), a crease across the bar with 61 MPa where the shape bends
+smoothly at 37 MPa. The legs are also 10.6 x 8 mm where the shape's are 6.7 x 8.5 mm. Neither looked into yet.
+
 
 ### Round PicoGK bars (2026-12-06)
 
@@ -3919,3 +3966,483 @@ have room without limit: measured as none, the bars at the eyes were flattened i
 (square 0.378, round as laid 0.349), deflection 10.3 mm; the flat oval by the upper right eye is gone (`bracket_picogk_round.png`).
 Left: a flat stripe along the lower middle bar, where the square bar has it too, and the closing's pinhole in a web by the upper left
 eye. The bracket's check ran on the CPU (6 min instead of 1) whenever under 5.5 GB of the GPU were free.
+
+### Square bars fitted into the design space (2026-12-07)
+
+The user's picture of the shove case: bars half cut off at the design space's edges ("it doesn't look very good when
+half of the beam is cut in a corner"). A square bar is drawn round its member's centre line, as wide as its material,
+its faces as the nearest face of the design space lies, and where the member runs along an edge (the apron's top), a
+slanted face, or a thin wall its section is turned against, the bar's corners stood up to 3.5 mm outside; the crop
+(`_result.shape`, design space union Keep) cut them flat. Measured on the tubes PicoGK gets: 9 of the shove's 32 bars
+over 0.3 mm out, on the finished bodies (faces on the design space's surface, away from the bosses, with bar material
+more than 0.15 mm beyond them) 749 mm2 shove, 633 weight, 895 the recipe's own loads, 442 clevis.
+
+Built (`bars._fit`, `bars.square_tubes(space=)`, `nodes_fea._bars` `space_at`; Joints PicoGK, square, not in walls,
+where the faces are meant to cut the bars): each tube's move, a turn about its line and each side's narrowing or
+widening are cubic B-splines along it, knots 1.5 x its larger side apart; the change is the least that keeps every
+corner of its sections (and the middles between them) 0.1 mm inside, the distance and the corners' paths linear round
+where they are, solved exactly as least-distance programming by NNLS and measured again 6 times. A ring whose corners
+cannot all fit has its own limits eased as little as it needs. What the change costs, and why (each tried and seen):
+
+- Measured from the bar's middle along its normal and across (as the round bars' `room`): a bar along a slanted
+  face kept a corner through it all along. So by the corners.
+- Ring by ring: tubes crumpled. One smooth move per tube (the B-spline).
+- The least move: it went back towards none between the places that needed it, and the bars came out wavy. The least
+  bending (`TUBE_BEND` 3: bending over 3 x the side costs as much as the move): a bar shifts or pivots as a whole.
+- Taking the part along the line out of each ring's move kinked tight bends (rings 0.1 mm apart); left in but cheap,
+  bars slid 6 mm out of their eyes: along the line costs 1000 x (`TUBE_ALONG`).
+- A turn as cheap as a 1 mm move per 10 degrees: bars turned to the 45 degree cap and twisted 5 degrees per mm,
+  crumpled. Now 10 degrees costs as a 5.5 mm move, at most 20 degrees (`TUBE_TWIST`).
+- Narrowing instead of bowing: the bolted bracket's deflection 10 -> 25 mm. The section's area is what costs
+  (`TUBE_AREA`), so a bar narrower one way gets thicker the other where it has room (at most 1.5 x).
+- Rings in an eye held softly: bar ends left their eyes as flat tabs; held firmly and fitted right up to the eyes, the
+  bars at the loaded eyes bowed and swung and the bracket bent 89% more (18.9 mm); fitted from 0.5 x the side, 56% more.
+  The fit fades in over 2 x the side from a boss or Keep (`TUBE_HELD`); there a bar stays where the optimizer put it.
+- Fitted alone, a joint's tube ends came up to 7 mm apart (steps in the bars): fitted again twice with each joint's
+  ends held where they went on average (`TUBE_JOINT`). Keeping joints where they were changed nothing measurable.
+
+The PicoGK meshes are now keyed by the tubes themselves (`PICOGK_VERSION` 3). Results, detail fine, safety factor /
+max deflection, and the cut faces (`docs/organic_parts/picogk_bars_fitted.png`):
+
+| Case | unfitted | fitted | cut faces |
+|---|---|---|---|
+| sideways shove | 1.29 / 3.91 mm | 1.46 / 4.37 mm | 749 -> 377 mm2 |
+| table weight | 0.875 / 2.70 mm | 0.961 / 2.65 mm | 633 -> 347 mm2 |
+| the recipe's own loads | 0.379 / 10.0 mm | 0.377 / 10.9 mm | 895 -> 250 mm2 |
+| clevis | 0.601 / 1.79 mm | 0.709 / 1.62 mm | 442 -> 346 mm2 |
+| hanger (Walls: not fitted) | 8.5 / 0.366 mm | the same | |
+
+The long cut stripes along the bars are gone; what is left lies within 2 x the side of an eye, where the bars are as
+before, and at a few joints. The design space here is a shell of walls about as thick as the bars, and a bar fully
+inside such a wall is a bar moved off its member: the closer to the eyes it is fitted, the more the bracket bends.
+
+
+### Bars laid out from their joints (2026-12-07, later)
+
+The user, on the fitted PicoGK bars: cleaner bars, and the joints taken into the bars' making, "so that it looks thought
+through". Close up (`docs/organic_parts/picogk_joints_planned.png`) the bolted bracket's joints were convex nodes with
+flat triangular facets, bars meeting them at different heights (their thicknesses 4.2-7.2 mm, normals 0-87 degrees off
+the joint's plane: each bar lay as the design space's nearest face did) and hairline creases where the fit had turned
+or tilted a bar. Yet 8 of its 12 joints are planar: their bars leave within 10 degrees of one plane.
+
+`bars.square_tubes` now lays the bars out from their joints. A joint whose bars leave it within `JOINT_PLANE` (15)
+degrees of one plane is planar: the bars end at its middle, run into it in its plane, stand across it as thick as the
+joint (the median of their sizes across it) and as wide as keeps their area, so their faces are flush and the joint
+is one flat piece, every inside corner rounded by PicoGK's closing; where the bars leave a side open (over half a
+turn between two) the outline goes round the middle half the bars' width out (`_round_joins`), as a bar bent there
+would. A bar between two planar joints turns from the one's plane to the other's (a rotation minimizing frame, the
+rest spread evenly; the bracket's turn 7-29 degrees over 16-26 mm). Joints in space keep a convex node. In the fit a
+tube only shifts within `JOINT_FIRM` x its side of a planar joint, and is laid in the joint's plane again after it.
+
+What it took, in order:
+- First try, all bars' thickness along the joint's normal: a bar on its edge there (its width across the plane, as
+  the test's three struts) was stood up a quarter turn, 11.5 mm tall. The rectangle is named the other way round
+  instead (`upright`), and a bar meets its second joint with its thickness or its width across that plane,
+  whichever turns less (from its own normal there one bar was turned a quarter turn along its length).
+- The joint's plane fitted to the bars' ways weighted by size^2 and read 2 sides along: a wide bar decided it and a
+  bar curving away read 28 degrees out of a plane it leaves at 7 (joint 4 then got a convex node, a wedge). Now
+  unweighted, read 1 side along (`JOINT_LOOK`). At 25 degrees instead of 15 joints 2 and 8 were laid flat and came
+  out wrinkled.
+- Twisting bars rippled: rings half a side apart with the section turning between them, the twisted quads'
+  diagonals showed. Rings at most `TUBE_TWIST_RING` (0.75) degrees of turn apart (with the ease's 1.5 x steepest).
+- The fit tilted bar ends up to 7 degrees out of their joint's plane (the design space's faces push them): a hairline
+  crease where the bar's face met the joint's. Turn, change of shape and tilt are dear near a planar joint
+  (`_fit(firm=)`), and after the fit each end is laid in its joint's plane and made as thick as the joint again.
+- The section's area evened out over 3 sides: the bars narrowed by their eyes, where the stress is highest (the
+  shove's safety factor 1.46 -> 1.0). Over 1 side (`TUBE_AREA_SPAN`).
+- A step beside a joint where a wider bar's end corner stood out past a narrower neighbour's side (the convex node had
+  made a slanted facet of it): the narrower one widens there to the wider one's width x -cos of the angle between
+  them (all of it where the two run on through the joint), over `JOINT_FLARE` (2) x its side.
+- A bar from a planar joint into an eye kept the joint's orientation all the way, up to 29 degrees against the design
+  space's face at the eye, where the fit is faded out: a new cut stripe by a leg eye. It turns back to its own
+  section at an end that is not at a planar joint (in a boss or Keep, or at a joint in space).
+
+Results, detail fine (safety factor / max deflection; before = the committed bars with the fit):
+
+| Case | before (committed, fitted) | laid out from their joints |
+|---|---|---|
+| bolted bracket, its own loads | 0.377 / 10.9 mm, cut faces 250 mm2 | 0.400 / 11.3 mm, 209 mm2 |
+| sideways shove | 1.46 / 4.37 mm, 377 mm2 | 1.66 / 3.75 mm, 370 mm2 |
+| table weight | 0.961 / 2.65 mm, 347 mm2 | 1.18 / 2.89 mm, 383 mm2 |
+| clevis (no free joint) | 0.709 / 1.62 mm | 0.70 / 1.62 mm |
+| hanger (Walls) | 8.5 / 0.366 mm | the same |
+
+Close up (`picogk_joints_planned.png`, whole part `picogk_joints_planned_whole.png`) the planar joints are one flat
+piece each, faces flush, inside corners filleted, no facets or creases.
+
+The joints in space (4 of the bracket's 12, bars up to 38 degrees out of any plane) look as before: convex nodes
+with facets. The tests: `test_square_tubes_are_laid_out_from_their_joints`.
+
+### Joints in space (2026-12-11)
+
+The user, on joint 3 of the bracket laid out from its joints: "this joint still doesn't look very good". Joint 3 is
+planar and was clean itself; the band across the bar leaving it was joint 1, 12 mm away, a joint in space (bars 25
+degrees out of any plane) with a convex hull node: the short bar between them ran into the hull and the long bar left
+it at an angle, and the hull's flat faces showed between them. The day before's change made it worse: that short bar
+twisted 27 degrees on its way to joint 1 (turning back to its own section, meant for bar ends in eyes).
+
+What was done, each looked at close up (`docs/organic_parts/picogk_joints_in_space.png`):
+- A bar turns back to its own section only at an end in a boss or Keep, not at a joint in space.
+- No more convex nodes. The joints in space split cleanly: at each of the bracket's four, three of four bars lie within
+  5 degrees of one plane and the fourth rises 48-59 degrees out of it; at the 3-bar corners of the sideways shove two
+  bars lie in a plane and the third rises at 60. Those bars are the joint's plate, laid out as a planar joint's, and the
+  rest are struts into it.
+- Struts ending square at the joint's middle looked like steps at joints 2 and 8; they were the crop: the plate chosen by
+  the bars' sizes stood 54-71 degrees to the design space's face (all four joints lie 3-5 mm inside a face) while another
+  set as large lay within 4-11 degrees of it. The set is now chosen by size x how nearly its plane lies along the face.
+  Crop-cut faces 324 -> 235 mm2.
+- Joint 1's long bar and the short one from joint 3 run on through it 22 degrees from straight: meeting at the middle, the
+  inside of the bend was a shallow V the closing hardly rounded. Two plate bars within `JOINT_ON` (35) degrees of straight
+  are now one bar there (`run_through`: both leave the middle along one line and bend to their own over `JOINT_THROUGH`
+  x the side).
+- The fit undid that: it turned plate bars about their lines near the joint (joint 1's three bars came out 6.4, 6.9 and
+  8.1 mm across the plate) and swung one 19 degrees in it. After the fit every plate is laid out again: bars into the
+  plane, as thick as the joint, their faces turned back into it, the through pair on one line.
+- A strut cut along the plate's far face (to bury its end) left a long slanted end face standing out beside narrow plate
+  bars, a flag by joint 1; cut along the plate's middle plane, or square at the middle, nothing shows
+  (`JOINT_STRUT_FACE` 0).
+- A bar of one straight piece had two points, so its joints could not bend it: tubes get points every half side first.
+
+Results, detail fine (safety factor / max deflection, crop-cut faces; before = the joints laid out the day before,
+with convex nodes at joints in space; committed = the bars as committed, with the fit):
+
+| Case | committed | before | now |
+|---|---|---|---|
+| bolted bracket, its own loads | 0.377 / 10.9 mm, 250 mm2 | 0.400 / 11.3 mm, 209 mm2 | 0.359 / 10.8 mm, 271 mm2 |
+| sideways shove | 1.46 / 4.37 mm, 377 mm2 | 1.66 / 3.75 mm, 370 mm2 | 1.57 / 3.85 mm, 402 mm2 |
+| table weight | 0.961 / 2.65 mm, 347 mm2 | 1.18 / 2.89 mm, 383 mm2 | 1.14 / 2.85 mm, 382 mm2 |
+| clevis | 0.709 / 1.62 mm | 0.70 / 1.62 mm | 0.702 / 1.62 mm |
+| hanger (Walls) | 8.5 / 0.366 mm | the same | the same |
+
+The bracket's own loads peak, as in every variant, at the notch where ring 2 meets the crop (-52.5, 20.3, 19.9:
+133.7 MPa), not at a joint; it moves a few percent with the bar beside it. Every joint of the bracket now has a flat
+plate, flush faces and fillets; at joint 1 the bar from joint 3 runs on through into the long bar.
+
+### Two load cases at once (2026-12-11)
+
+The bolted bracket held as before, with the table's weight (500 N down on each apron's bolt holes) and the sideways
+shove (300 N bearing, +Y, on all of them) as two Load Cases, optimized from scratch (fine, 125 iterations, stopped at
+Max iterations, 254 s), then drawn as PicoGK square bars with the joints laid out as above: 40 bars 4-12 mm wide, 19
+joints (one of 6 bars, two of 4), every one a plate, with struts where it is in space; nothing failed.
+
+| | safety factor / max deflection | peak |
+|---|---|---|
+| optimized shape | 1.01 / 6.59 mm (Weight) | 47.4 MPa at (-45.7, -20.7, 19.9), Weight |
+| PicoGK bars | 0.903 / 5.81 mm (Shove) | 53.1 MPa at (-23.1, -6.8, -53.1), Shove |
+
+The bars' peak is where two bars enter the lower leg eye: the optimized shape joins them into one broad stem above the
+eye, the bars keep two with a small fillet between them; not a joint. Crop-cut faces 420 mm2 (1.4% of the surface),
+the most of any case, by the upper eyes and the leg eye. Close up (`docs/organic_parts/picogk_two_cases*.png`):
+- creases across the plate at joints 0, 6 and 8, where bars come into it at shallow angles;
+- joint 9, a few mm from the middle eye's ring, is crowded with short bars and stubs into the ring: a small window and
+  slivers between ring and bars;
+- small bumps where struts enter the side of a plate bar (joints 15, 16);
+- joints 13-16 come in pairs 5-8 mm apart, two plates side by side.
+
+### Struts square to their plate (2026-12-11)
+
+The user circled joint 4 of the two-case bracket: the corner where its top bar turns down, by an eye. All four top
+corners (joints 2-5) are alike: two plate bars in the outer face's plane and a short, fat arm from the eye (10-13 mm
+wide, 6-7 thick, 11-14 mm long, 52-63 degrees out of the plate) as a strut. The strut kept its own section, turned
+19-43 degrees against the plate, twice as wide as the corner's bars (3.5-6 mm): its corner stood out above the top
+bar as a box at an angle, with creases round it. Struts appear in every bracket case (own loads 4, shove 2, two cases
+7); the clevis and the hanger have none.
+
+Tried, on joint 4 and then on every strut (`docs/organic_parts/picogk_struts_*.png`):
+- Turned square to the plate (`square_to`: two faces across the plate, two meeting it along lines in it, whichever is
+  the smaller turn): the faces meet the corner along straight lines; alone the arm still overhangs the bars.
+- A pad under each strut (the convex hull of the plate bars' ends and the strut's footprint, as thick as the plate): a
+  block stuck on the corner. Taken out.
+- Narrowed at the joint to the plate's widest bar, its footprint both ways: the corner reads as one shape, crop-cut
+  faces 369 -> 291 mm2, but the two-case bracket fell 0.90 -> 0.75, its peak at the root of joint 2's arm (32 mm2 where
+  the two bars it fed had 53). So no narrower than keeps the plate bars' sections together (`JOINT_STRUT_AREA` 1): 0.896,
+  the peak back at the leg eye.
+- Turning back to the eye's orientation over the arm (30-43 degrees in 11-14 mm): a fold across each of the shove's
+  arms. Square all along (`JOINT_STRUT_BACK` 0): flat arms; left is a nick where joint 4's arm meets its eye and a line
+  where joint 2's meets the ring's top, at an angle to it. Turning back only in the last half side (inside the eye) kept
+  the nick and some of the fold. At most 20 degrees towards square: still a fold. Square all along kept.
+
+Results, detail fine (safety factor / max deflection; before = the joints in space of the same day):
+
+| Case | before | now |
+|---|---|---|
+| bolted bracket, its own loads | 0.359 / 10.8 mm | 0.360 / 10.8 mm |
+| sideways shove | 1.57 / 3.85 mm | 1.51 / 3.93 mm |
+| table weight | 1.14 / 2.85 mm | 1.13 / 2.96 mm |
+| two load cases | 0.903 / 5.81 mm | 0.900 / 5.88 mm |
+| clevis | 0.702 / 1.62 mm | the same |
+| hanger (Walls) | 8.5 / 0.366 mm | the same |
+| wall bracket (136 bars) | 0.869 / 1.18 mm | 0.862 / 1.17 mm |
+
+The shove's peak is where it was with the old code, (-22.4, -20.1, -19.4), no strut there (30.6 -> 31.6 MPa: the fit
+settles a little differently). Crop-cut faces of the two-case bracket 420 -> 359 mm2. Left: a shallow strut (26
+degrees, own loads' joint 2) has a small step where it leaves the joint; the wall bracket is plates traced as 136 bars
+down to 0.85 mm and looks rough with or without this.
+
+### A web is no frame (2026-12-12)
+
+The user: the wall bracket "looked like mess". Its settings (Max thickness 4, Members struts only, Keep 20%) make the
+optimizer spread the material into a sponge of thin members round small holes; the trace made 136 members of it, 62%
+of them shorter than twice their side (48% of their length), drawn as bars and closed by PicoGK a tangle. The brackets:
+27-40 members, 3-10% of their length in such stubs; the median length / side 1.7 against 2.9-4.1. The old fallback
+(bars leaving the part in more pieces) never fired: the closing glued the tangle into one piece. Now more than
+`BAR_STUBS` (30%) of the members' length in members shorter than `BAR_STUB` (2) x their side shows the optimized shape
+with a warning that says what makes a frame. Its safety factor is the sponge's, 0.352: the tangle read 0.862 only
+because closing it filled in far more material than the optimizer kept.
+
+Looking for why the stubs read so stubby: a member's thickness (the trace's `span`, the bars' thickness, and the width
+as its section over it) was walked along the design space's raw gradient in steps of that gradient's length. On the
+design space's middle ridge the gradient is short (central differences across the ridge cancel) and the walk hardly
+moved; where a member runs at a face the gradient points along it and the walk measured its length. A 5 mm round strut
+read 11-14 mm thick and 2-4 mm wide. Now the walk goes along the normal made square to the member's line, unit length,
+and where that is shorter than `SPAN_SURE` (0.5) the member's thickness elsewhere is taken. The wall bracket stays a web
+(it is one); bars elsewhere got their real sections:
+
+| Case | before | now |
+|---|---|---|
+| bolted bracket, its own loads | 0.360 / 10.8 mm | 0.347 / 10.9 mm (the ring-2 crop notch, 138 MPa) |
+| sideways shove | 1.51 / 3.93 mm | 1.55 / 4.03 mm |
+| table weight | 1.13 / 2.96 mm | 1.14 / 2.97 mm |
+| two load cases | 0.900 / 5.88 mm | 0.911 / 5.74 mm |
+| clevis | 0.702 / 1.62 mm, bars 5.8-7.9 mm | 1.09 / 0.863 mm, bars 8.8-10 mm |
+| hanger (Walls, Bar size 7) | 8.5 / 0.366 mm | the same |
+| wall bracket, Max thickness 4 | bars 0.869 / 1.18 mm (a tangle) | the optimized shape, 0.352 / 2.26 mm, with a warning |
+
+The wall bracket with settings that make a frame (`docs/organic_parts/picogk_wall_bracket_settings.png`): the bracket's
+own (Max thickness 20, Max section 50, Min 4, Keep 13%): the five bosses take most of the material, five thin links,
+0.149. Keep 20%, Min 4 and Max thickness 12 (struts only): 6 bars, 1.63 / 0.90 mm; no Max thickness: 7 bars, 1.63 /
+1.10 mm: a back plate against the wall (one member 35-39 mm wide, its back face the design space's: crop-cut faces
+223-375 mm2) and bars to the tube. The bars' tests: the three struts of the PicoGK joints test, 1.5 x their diameter
+clear between the balls and the joint, are stubs now; the test's struts are 21 mm long instead of 14.
+
+### CalculiX as a check of our analysis (2026-12-14)
+
+The user asked whether CalculiX is something to use. Tried as a second opinion on a finished body, not in the
+optimizer (a solve per iteration on a new tet mesh of a changing shape would be far too slow). CalculiX 2.24 and gmsh
+4.15 from conda-forge in a conda env of their own (`ccx`), run as separate programs (GPL). The part: the bolted
+bracket's table-weight case drawn as PicoGK bars (two 500 N forces straight down on the apron bolt holes, the leg's
+holes held), the body at 0.3 mm reduced within 0.05-0.1 mm (54-85k triangles), tet-meshed by gmsh (Delaunay: HXT
+crashed on this surface; C3D10, second order), held nodes and loaded triangles those within 0.2 mm of the CAD faces,
+the force spread evenly over them (a 6-node triangle under an even traction: corners 0, each midside node a third),
+PA12 (E 1700, nu 0.39, strength 48). Ours: Static Analysis as the node runs it, 0.51 mm voxels, 390k elements.
+
+| | ours (voxels) | CalculiX 204k nodes | 302k | 322k |
+|---|---|---|---|---|
+| max deflection | 2.970 mm | 2.945 mm | 2.965 mm | 2.960 mm |
+| peak away from the supports | 42.3 MPa | 63.0 MPa | 70.0 MPa | 70.5 MPa |
+| safety factor | 1.14 | 0.76 | 0.69 | 0.68 |
+| solve | (GPU) | 16 s, 2.2 GB | 31 s, 4.4 GB | 27 s, 3.6 GB |
+
+- Stiffness agrees within 1% and the median surface stress too (6.9 / 7.0 MPa). Higher up ours reads low: the 90th
+  percentile 14.0 against 16.2 MPa, the 99th 23.3 against 28.9.
+- Hot spots where CalculiX settles (within a few % over the three meshes) read 20-50% higher than ours: the eye at
+  (61, -3.6, 27.9) 38 against 30 MPa, (-51.7, -16.8, 23.7) 48 against 32, the lower eyes 37-43 against 25-26. The
+  voxels (0.51 mm, values averaged over an element and extrapolated to the surface) do not resolve a fillet of a
+  few mm: our safety factors are optimistic where it matters.
+- Both peaks (ours and CalculiX's) are at the same spot, the notch where the top eye meets the crop (49.6, 19.9,
+  19.9, and its mirror image): a sharp inside corner (Edges 0) where the vertical bar meets the eye's underside.
+  CalculiX's value there rises with every mesh (63, 70, 70.5): no number is right for a sharp corner, in either solver;
+  it wants a radius (Edges), and then a check that resolves it.
+- The full 112k-triangle surface (426k nodes) crashed CalculiX while reading its input (an access violation; this
+  Windows build's stack, probably): keep models under ~350k nodes, or find another build. CalculiX needs the env's
+  `Library\bin` (and `mingw-w64\bin`) on PATH, else "DLL not found" (0xC0000135).
+
+Scripts kept in the session's scratch only (ours.py: our analysis' report and stress at the body's vertices;
+prep.py: the reduced STL and the CAD faces' triangles; run_ccx.py: mesh, input file, guarded run, .frd read back).
+Pictures: `docs/fea_check/calculix_hot_spots.png`, `calculix_stress_maps.png`.
+
+### Reading stress at the surface (2026-12-15)
+
+The user asked whether CalculiX could make our own analysis more accurate. Four parts with a known answer, each a STEP
+file (OCP) analysed by both: a plate 80 x 40 x 5 with a hole D10 pulled with 1000 N; a flat bar 8 thick stepping from 30
+to 18 wide with R2 fillets, pulled with 1000 N; a round bar D24 with a U groove R2 (root D20) bent by 100 N 40 mm from
+the groove; an L of a base 40 x 20 x 6 and an upright 6 x 20 x 40 with an R3 fillet inside, held at the base's end, 200 N
+sideways on top. CalculiX: C3D10 refined to 0.2 and 0.1 mm at the stress raiser (gmsh's size callback, the exact OCC
+geometry), the peaks within 0.3% of each other (16.61, 15.59, 9.03, 90.42 MPa; Heywood's plate 16.1 in plane stress,
+Peterson's shoulder and groove agree). PA12. Ours (the peak away from the supports, as the report gave it):
+
+| | hole | shoulder | groove | L fillet |
+|---|---|---|---|---|
+| draft (0.74 / 0.73 / 0.97 / 0.61 mm) | -12.6% | -23.1% | -28.6% | -13.2% |
+| medium (0.40 / 0.40 / 0.53 / 0.33 mm) | -5.4% | -9.8% | -16.8% | -7.6% |
+| deflection | +0.8..2.8% | +0.0..0.6% | -0.2..-1.8% | -0.6..-1.2% |
+
+- **The solution is right; reading it was not.** Our element-centre stresses against CalculiX's at the same points
+  (quadratic tet interpolation), by depth under the surface: 0.97-1.02 on average at every depth, the cut elements
+  included, at draft too. But a stress raiser's peak is at the surface, the stress falls 20-40% within an element
+  there, and the old reading (element centres, one element's linear step along x, y or z) stopped short of it.
+  A cut element's stress stands for its solid part, which lies deeper than its centre (hot cut elements: 0.86-0.97
+  of CalculiX at their centre, 0.99-1.12 at their solid part's centroid).
+- **Didn't work:** least-squares patch fits of the tensor over 2-3 elements (as SPR; linear or quadratic, centres or
+  solid centroids): they smear a 2 mm groove's peak, -40%. The containing element's own field (incompatible modes
+  recovered) at the surface point: slivers read 20-50% high. A fit against depth and place along the surface:
+  unstable. Smoothing on the analysis' own grid: blurs narrow peaks (the groove -35% at 0.7 elements).
+- **The surface reading** (`recovery.surface_tensors`): per element the surface runs through, the surface point
+  nearest its centre (the part's distance at the centres and its gradient), the tensor sampled along the inward
+  normal (trilinear over the centres of elements at least half full) and extrapolated to the surface, only its
+  components in the surface's plane kept (a free surface carries no traction: +1-6% on its own). Depths 0.75 / 1.5 /
+  2.25 elements read 3-8% low (the staircase of cut elements), 1.5 / 3 linear bent less of the curve, 1 / 2 / 3
+  quadratic was 1-2% low on average where 12+ elements cross the radius, with 1-4% scatter from point to point. Alone
+  it gives -6.8 / -14.1 / -24.3 / -4.2% at draft and -3.3 / +0.6 / -10.3 / +1.4% at medium: a bend a few elements
+  across is beyond any reading of those elements.
+- **Submodels** (`recovery.refine`): a box round a hot spot solved again with elements 2-8 x smaller, the global
+  displacements held on its cut faces (read trilinearly, the nodes outside the part first given their neighbours').
+  Its interior matched CalculiX to 0.5% at every depth. The box's size hardly matters (3, 4 or 6 global elements each
+  way: under 1%); what matters is elements across the radius (8: -10%, 15: -3%, 20+: 1-2%), so the factor comes from
+  the bend's radius (`PER_RADIUS` 15). The point-to-point scatter lifted the maximum 2-9% (+8% on the L at 4 and 6 x
+  finer, with the reading unbiased on average); smoothed along the surface over a Gaussian of `SMOOTH`: 0.7 elements
+  -3..+4.5%, 1.0 -4.7..+2.6% (the groove at draft then at the 6 x cap: 12 elements across), 1.5 bent the groove 5-8%
+  low. With 1.0 and an 8 x cap: **-2.9..+3.0%** on all eight, the colours near the refined peaks too.
+- **Which spots:** the highest surface readings away from the supports (at least 0.6 of the highest, 6 elements
+  apart), each raised by how low the reading can be at its radius (`UNDER` / (r / h): 24% at 2 elements across, 10% at
+  4), refined in that order while that could still beat the highest stress found, at most 3. The highest is always
+  refined (factor 2 at least): beside a sharp inside corner the analysis reads highest an element or two away, on the
+  flat. A box whose peak lies at its edge, or where the bend asks for finer elements, moves there and is solved again
+  (at most twice).
+- **The radius:** first from the curvature of the distance field half an element under the surface (its level sets
+  are round, radius r + depth, under a concave bend). Fine on CAD meshes, but a union's min() keeps a sharp crease
+  inside a sharp inside corner, so an L of two boxes read flat. Now off the surface itself: samples h / 8 apart,
+  moved onto the surface along the gradient, and the circle rising as they do along the normal (z = t^2 / 2r, the 90th
+  percentile: a fillet bends one way); per spot the lower quartile over its 8 hottest neighbours (one point's estimate
+  jumps between ~0 and flat round a corner the mesh rounds over a facet; the median at the bracket's notch was 1.8 mm).
+- **Sharp corners:** a bend the finest box cannot give 15 elements across is solved at 4 and 8 x finer; when the peak
+  grows more than 8% it is a sharp corner, with no settled stress (the bracket's crop notch: ours 51, 58, 77 MPa at 3,
+  4 and 8 x, CalculiX's 63, 70, 70.5 with its three meshes). The report keeps the finer value and says to round it.
+- **Cost:** a box of 40^3 elements solved to 1e-4 on the grid's own coarse levels: 0.3-1 s on the CPU (factorizing as
+  fine a level as an analysis does: 3 s a box), and only the condition triangles reaching into the box sampled (all of
+  them: 2 s). Medium analyses of these parts 2-3.5 s on the GPU in all; on the CPU 1.5-4 s more than before.
+- **The bracket** (the bars body CalculiX checked, h 0.51): the peak 42.3 -> 76.7 MPa at the crop notch, called sharp,
+  safety factor 1.14 -> 0.63 with the note; GPU 38 s. The eyes CalculiX settles at (38.5 and 47.3 MPa) still colour
+  32.7 and 35.3: only boxes that could hold the highest stress are solved again, the rest is the surface reading.
+- Frames size their bars until the body check reaches the safety factor: it now reads the higher (truer) peaks, so
+  bars may come out thicker than before.
+
+Scripts in the session's scratch only (make_parts.py, ref_ccx.py, ours_bench.py, diagnose.py, recover*.py, submodel*.py,
+evaluate.py, bracket_eval.py). Picture: `docs/fea_check/reading_accuracy.png`.
+
+### Stress-based topology optimization, a prototype (2026-12-15)
+
+The user asked whether the optimizer could be based on the stress instead of the stiffness. Prototyped in the session's
+scratch (not in the engine): the lightest design whose stress stays under a limit in every load case, on the engine's
+own Problem (filter, projection, Extrude along, skin and Keep solid, multigrid), with
+- stiffness SIMP rho^3 and, as the compliance optimizer, the eroded design (`carrying`): with the design itself the
+  members came out thinner than Min thickness and the node thickened them 78% (that result: 79 g, safety factor 1.05);
+- the element-centre von Mises stress relaxed by xb^0.5 (qp-relaxation), over the elements at least half in the design
+  space and not within 2 elements of a support, all load cases in one P-norm (P 8), scaled every iteration by
+  max / P-norm (damped 0.5, Le et al. 2010; the factor settled at 0.53-0.58);
+- the gradient by one adjoint solve per load case (checked against central differences: within 0.03%) and MMA
+  (Svanberg, one constraint, the volume as the objective), from the full design space with moves of 0.03: from 0.5 with
+  0.1 it emptied everything at once while the limit was far, and grey material's relaxed stress kept falling as it
+  emptied, until the part fell apart (deflection x2500, NaN); projection sharpness doubled every 30 iterations to 16.
+
+The extruded hanger (9 load cases, PETG, Min thickness 5.5, Fillet 4, Edges 2), the stress design at draft (1.8 mm,
+210 iterations, 12 minutes on the GPU), today's at medium with a coarse start; every result built and checked by the
+node (Static Analysis with the hot spots solved again):
+
+| | mass | safety factor | peak | away from the shaft holes |
+|---|---|---|---|---|
+| Keep 30% | 84.5 g | 7.98 | 5.64 MPa (a leg's joint into the plate) | 5.54 |
+| stress, 7 MPa | 92.5 g | 8.50 | 5.30 (the right post's top) | 4.96 |
+| Keep 35% | 93.4 g | 11.08 | 4.06 | 3.90 |
+| stress, 5 MPa | 96.0 g | 11.04 | 4.07 (the blind shaft hole's corner) | 2.55 |
+| Keep 40% | 106.3 g | 12.79 | 3.52 (the hole's corner) | 1.66 |
+| Keep 50% | 130.8 g | 11.3 | 3.98 (the hole's corner) | |
+
+- **No lighter at the same safety factor.** The 7 MPa design is 9% heavier than Keep 30% for 6% more safety factor; the 5
+  MPa one is Keep 35% again. Keep 20% cannot run here: the skin and the Keep plate are 21% of the design space.
+- **The shapes differ:** the stress designs are one closed frame (a lower chord through all three shaft eyes, posts at
+  the ends, a V in the middle), stressed evenly all over; today's are a V of legs per shaft, the peaks where the legs
+  join the plate. Picture: `docs/organic_parts/stress_topology_hanger.png`.
+- **Why it buys nothing here:** what the optimizer limits is not what the check reads. The draft voxels' element-centre
+  stress, before the fillets, smoothing and Edges, against the finished body's peaks: 5 MPa in the optimizer was 2.55
+  away from the holes, 7 was 4.96 (0.5-0.7, not a fixed ratio), and the peaks that decide the safety factor are joints
+  and fillets the optimizer never sees. The 9 load cases already spread today's material, and Min thickness holds most
+  members at their thinnest. At 5 and 7 MPa the optimizer's highest stresses were all in the web (none at the shaft
+  holes), and the 7 MPa design was only 1.6% lighter than the 5 MPa one (35.0 / 36.6% of the design space).
+- Not tried: the stress design at medium (as fine as today's), a limit corrected by the result's check between runs, a
+  part with a sharp re-entrant corner and one load case (the classic L-bracket, where stress designs are known to win).
+
+Scripts in the session's scratch only (stopo/: mma.py, stress_to.py, hanger.py, run_stress.py, compliance.py, show.py,
+pics.py, where.py, fd_check.py).
+
+#### On more parts (2026-12-15)
+
+The user asked for the prototype on other parts. Both optimizers at medium this time, the same settings for both, every
+result built and checked by the node; "today's mass" is today's optimizer interpolated between its two Keep % that
+bracket the stress design's safety factor. The stress limit leaves out the elements within 2 of a loaded node too
+(`loads=1`; as around supports): on the bolted wall bracket the highest stress sat on a loaded bolt hole's rim, in the
+skin, where no layout can lower it, and with it in the limit the constraint stayed 17-33% over while the volume fell
+anyway. Each stress run took 5.5-6.5 minutes on the GPU (230-250k free elements, 210 iterations), today's 0.5-1.5.
+
+| part | stress design | mass | safety factor | today's mass for that SF | |
+|---|---|---|---|---|---|
+| L-bracket (100 x 100, arms 40, 10 thick, Extrude along, 80 N at the tip), sharp inside corner | 20 MPa | 26.2 g | 2.45 | 31.4 g | -17% |
+| | 14 MPa | 28.3 g | 2.79 | 33.8 g | -16% |
+| the same, inside corner rounded 5 mm | 20 MPa | 25.9 g | 3.90 | 27.3 g | -5% |
+| | 14 MPa | 28.0 g | 4.20 | 28.7 g | -2% |
+| clevis (4 load cases: up, 45 degrees either way, a sideways shove; Symmetry x), sharp inside edges | 20 MPa | 49.1 g | 1.90 | 65.4 g | -25% |
+| | 14 MPa | 60.6 g | 2.64 | 91.7 g | -34% |
+| the same, inside edges rounded 3 mm | 20 MPa | 48.9 g | 2.57 | 55.2 g | -11% |
+| | 14 MPa | 58.5 g | 3.37 | 72.7 g | -20% |
+| bolted wall bracket (3 loads in one case) | 18 MPa | 19.8 g | 1.20 | (Keep 15%: 18.2 g, 1.28) | heavier |
+| | 25 MPa | 15.6 g | 0.92 | | |
+
+- **Sharp inside corners flatter it.** On both parts with a sharp concave edge of the design space every design's peak
+  was there, read as a sharp corner (no settled value), and how much of that corner a design keeps decides its number.
+  Rounded (5 mm, 3 mm) the readings settle (the 0.4 mm surface samples agree with the check's peak within 3%) and the gain
+  shrinks: L-bracket 16-17% -> 2-5%, clevis 25-34% -> 11-20%.
+- **The clevis gains for real:** its safety factor is set by the 45 degree pulls, while the sum of compliances today's
+  optimizer minimizes is led by the soft sideways shove, so it spends material on a wide web that stiffens the shove
+  (Keep 25%); the stress designs have two slimmer, evenly stressed legs (picture:
+  `docs/organic_parts/stress_topology_clevis.png`). A part whose load cases differ a lot in how soft they are is where
+  a stress limit pays; the hanger's 9 cases are alike, and it gained nothing.
+- **A single load case, rounded, gains little** (the L-bracket: 2-5%): with one case the stiffest layout is close to the
+  most evenly stressed one.
+- **The wall bracket loses:** its safety factor is the bearing stress at the loaded bolt holes' rims, which the limit
+  had to leave out; the stress designs take material from around those holes and the rims' stress rises (S18: 37.6 MPa
+  at the 600 N hole's rim, Keep 20% 27.2, Keep 15% 35.1). Away from the holes (over 6 mm from every support and load face) S18 reads 10.0
+  MPa, Keep 20% 9.9 MPa with 19% more mass: where the layout is free the stress design is lighter, but the part's
+  number is decided elsewhere.
+- The stress designs are less stiff for their mass (the rounded L-bracket's 20 MPa design deflects 1.50 mm at 25.9 g,
+  Keep 30% 1.33 mm at 24.7 g), as expected: stiffness is not what they ask for.
+- What the optimizer limits is still not what the check reads (20 MPa on the voxels was 11.6 MPa at the rounded
+  L-bracket's corner, 17.5 at the clevis's), so a limit must be found by trying, as Keep % is today.
+
+Chart of all six: `docs/organic_parts/stress_topology_parts.png`. Scripts: stopo/parts.py, run_part.py, peaks.py,
+chart.py, make_lbracket*.py, make_clevis_r.py (session scratch).
+
+### Optimize for strength (2026-12-16)
+
+The user asked for the stress-based prototype as an option of Topology Optimization. Input **Optimize for** (stiffness /
+strength) and **Safety factor** (shown for strength, in place of Keep %): the stress may reach the material's strength /
+Safety factor. `engine/fea/strength.py` (`StrengthOptimizer`, a `topology.Optimizer` with its own step) and
+`engine/fea/mma.py`; the method is the prototype's, with the loaded nodes' 2 elements left out of the limit as the
+supports' (the wall bracket's lesson).
+
+- **MMA on the GPU.** The prototype's MMA ran on the host: 0.84 s a step for 250k variables, 3 s for 1M, half of a
+  medium iteration. The same subsolv on the problem's arrays (n-sized vectors on CuPy, the m-sized ones numpy: m is 1, or
+  2 with Max thickness / Max section) is 0.13-0.19 s and agrees with the prototype's to 1e-12.
+- **Settling.** MMA keeps some variables moving its whole step (0.03) for ever, so the largest change says nothing; done
+  when over 10 iterations at sharpness 16 the volume stays within 1% and the highest stress within 1% of the limit, and
+  the sharpness doubles early once that holds after 15 iterations at it. The rounded clevis through the node: 114
+  iterations, 85 s (the prototype ran 210 iterations, 319 s), 15.8% of the design space, 48.8 g, safety factor 2.56 (the
+  prototype's 48.9 g and 2.57). The rounded L-bracket: 139 iterations, 61 s, 26.5 g, safety factor 3.83 (25.9 g, 3.90).
+- **A limit no shape holds.** The test cantilever (30 x 10 x 10 mm, 1 mm elements, 50 N) at 14 MPa: the eroded design
+  loses its outer layer at the design space's faces (`filter_empty`), so even nearly full the root's elements read 14.4
+  MPa; the volume stood at 88.6% with the constraint 3% over, to Max iterations. Now that settles too (the volume steady
+  and the stress steadily over the limit) with a warning on the card (`OVER_LIMIT`).
+- **What is limited is not what the check reads.** The eroded design's element-centre stress, before smoothing, fillets
+  and Edges: the rounded L-bracket asked for 2.25 and got 3.83, the clevis 2.56. The card says so when the two are more
+  than 15% apart, with what to type (safety^2 / got; about 1.3 for the L-bracket, a guess: the relation is not
+  proportional, 20 -> 14 MPa moved its safety factor only 3.90 -> 4.20).
+- **The design's own stress, tried and dropped** (`strength.CARRYING = False`, stiffness and stress of the design
+  rather than the eroded one): the rounded L-bracket was down to 18% of the design space at iteration 120, where the
+  eroded one settles at 33%, then at sharpness 16 members thinner than an element broke the load path (highest stress
+  40,000 MPa, iterations 2 s -> 6-9 s) and it never recovered. The prototype's hanger did the same at draft.
+- Max iterations is 0 = auto now: 125 for stiffness as before, 300 for strength. The key holds the limit (strength /
+  safety factor, so a new material strength optimizes again) and `strength.identity()`, not Keep %, Smoothness, Prefer or
+  pruning dead ends, which strength mode does not use (those inputs are hidden on the card; the volume objective empties
+  what carries nothing, and the finished part is still trimmed).
+- Tests: tests/test_strength.py (MMA's known optima and resume, the gradient against central differences, the limit held,
+  a limit no shape holds, exact resume with and without Max thickness, the coarse start's handover, the key, the node),
+  tests/test_gpu.py `test_gpu_strength_mode_matches_cpu`. The card: `docs/organic_parts/strength_mode_card.jpg`.

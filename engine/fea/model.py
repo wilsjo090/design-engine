@@ -574,7 +574,7 @@ def marker_samples(condition, count=24):
     return pts, np.where(norm > 0, dirs / np.maximum(norm, 1e-300), -normals), sizes, tri
 
 
-def apply_conditions(grid, phi, conditions):
+def apply_conditions(grid, phi, conditions, partial=False):
     """Fixed DOFs (X, Y, Z, 3) bool, nodal forces (X, Y, Z, 3) in N, and notes for the report.
 
     Points sampled on the chosen faces (h/3 apart) are located in the grid. Supports: the nodes of
@@ -582,7 +582,8 @@ def apply_conditions(grid, phi, conditions):
     element faces, only that layer of nodes) and have material are fixed in x, y and z. Loads: each point's force
     (area x traction) goes to the corners of its element with trilinear weights, shared among the
     corners that have material; the total is scaled back to the full amount when part of the faces
-    lies off the part."""
+    lies off the part. partial: a submodel's box, which holds only part of the faces: what lies in it, nothing
+    scaled, nothing refused."""
     nodes = grid.nodes
     act = active_nodes(phi).ravel()
     fixed = np.zeros(nodes + (3,), dtype=bool)
@@ -592,9 +593,18 @@ def apply_conditions(grid, phi, conditions):
     # took 0.7 of 1.2 s for the 1.2M points of a fine analysis
     cx, cy, cz = CORNERS[:, 0], CORNERS[:, 1], CORNERS[:, 2]
     offsets = (cx * nodes[1] + cy) * nodes[2] + cz
+    box = (np.asarray(grid.origin) - grid.h, np.asarray(grid.origin) + (np.asarray(grid.shape) + 1) * grid.h)
     for cond in conditions:
-        pts, areas, normals = sample_triangles(cond.triangles, grid.h / 3, stretch=cond.kind != "fixed")
+        triangles = cond.triangles
+        if partial:      # only the triangles reaching into the box (sampled h / 3 apart, all of them took seconds)
+            t = np.asarray(triangles, dtype=np.float64)
+            triangles = t[((t.min(axis=1) <= box[1]) & (t.max(axis=1) >= box[0])).all(axis=1)]
+            if not len(triangles):
+                continue
+        pts, areas, normals = sample_triangles(triangles, grid.h / 3, stretch=cond.kind != "fixed")
         if not len(pts):
+            if partial:
+                continue
             raise ConditionError(f"{cond.label or cond.kind}: no faces chosen")
         rel = (pts - grid.origin) / grid.h
         e = np.clip(np.floor(rel).astype(np.int64), 0, np.asarray(grid.shape) - 1)
@@ -605,6 +615,8 @@ def apply_conditions(grid, phi, conditions):
         on &= np.all((rel >= -0.5) & (rel <= np.asarray(grid.shape) + 0.5), axis=1)[:, None]  # off the grid
         hit = on.any(axis=1)
         if not hit.any():
+            if partial:
+                continue
             raise ConditionError(f"{cond.label or cond.kind}: its faces are not on the part (no material there)")
         if cond.kind == "fixed":
             share = float(areas[hit].sum() / areas.sum())
@@ -625,7 +637,7 @@ def apply_conditions(grid, phi, conditions):
         # carrying nothing) got 276 N instead of 200
         f = cond.traction(normals, pts) * areas[:, None]
         size = np.linalg.norm(f, axis=1)
-        share = float(size[ok].sum() / size.sum()) if size.sum() > 0 else 1.0
+        share = float(size[ok].sum() / size.sum()) if size.sum() > 0 and not partial else 1.0
         if share < 0.9:
             notes.append(f"{cond.label or cond.kind}: {100 * (1 - share):.0f}% of it would act off the part, so the "
                          f"rest carries it")
@@ -641,6 +653,9 @@ def apply_conditions(grid, phi, conditions):
         for d in range(3):
             force[lo:hi + 1, d] += np.bincount(flat - lo, weights=(ws * f[:, None, d]).ravel(), minlength=hi - lo + 1)
     force = force.reshape(nodes + (3,))
+    if partial:
+        force[fixed] = 0.0
+        return fixed, force, []
     if not fixed.any():
         raise ConditionError("the part is not held anywhere: add Fixed Faces")
     if not np.abs(force).max() > 0:
@@ -652,14 +667,14 @@ def apply_conditions(grid, phi, conditions):
     return fixed, force, notes
 
 
-def apply_cases(grid, phi, conditions):
+def apply_cases(grid, phi, conditions, partial=False):
     """`apply_conditions` for every load case (`Conditions.cases`): fixed DOFs (the supports, the same
     in every case), nodal forces (cases, X, Y, Z, 3), the cases' names ([None] without Load Case
     nodes) and the notes (each once)."""
     fixed, forces, names, notes = None, [], [], []
     for name, subset in conditions.cases():
         try:
-            held, force, more = apply_conditions(grid, phi, subset)
+            held, force, more = apply_conditions(grid, phi, subset, partial)
         except ConditionError as err:
             raise ConditionError(f"{name}: {err}" if name else str(err)) from err
         fixed = held if fixed is None else fixed | held

@@ -563,6 +563,29 @@ def test_gpu_topology_extrudes_as_the_cpu(gpu, tmp_path):
     assert fields[1].dtype == np.float32 and np.abs(fields[1] - fields[0]).max() < 1e-4
 
 
+def test_gpu_strength_mode_matches_cpu(gpu, tmp_path):
+    # Optimize for strength: the stresses, their adjoint solves and MMA (`engine/fea/mma.py` on CuPy arrays) take the
+    # CPU's steps, the design in float32
+    from engine.fea import strength as ST
+    from engine.fea import topology as T
+    from engine.fea.materials import PRESETS
+    from engine.fea.model import Condition, Conditions
+    from engine.graph.nodes import import_step
+    from test_fea import _box_step, _face_id
+    mesh = import_step(_box_step(tmp_path / "box.step", (30, 10, 10)), 0.01, 1, 0.5)[0]
+    ids = mesh.face_attributes["cad_face"]
+    end = lambda at: mesh.triangles[ids == _face_id(mesh, 0, at)]
+    conds = Conditions((Condition("fixed", end(0.0)), Condition("load", end(30.0), amount=50.0, direction="-Z")))
+    found = {}
+    for name, xp in (("cpu", np), ("gpu", gpu)):
+        p = T.prepare(F.body_from_mesh(mesh, 2.0), conds, PRESETS["PLA"], skin=1.0, h=1.0, xp=xp, allow=20.0)
+        opt = ST.StrengthOptimizer(p, 20.0, max_iterations=60).run()
+        found[name] = opt.history[-1][1], opt.records[-1][0], opt.density()
+    (v_cpu, s_cpu, d_cpu), (v_gpu, s_gpu, d_gpu) = found["cpu"], found["gpu"]
+    assert v_gpu == pytest.approx(v_cpu, abs=0.01) and s_gpu == pytest.approx(s_cpu, rel=0.03)
+    assert np.mean(np.abs(d_gpu - d_cpu) > 0.5) < 0.03
+
+
 def test_gpu_solver_kernels_let_their_hierarchy_go(gpu):
     # the kernels' data refers to its level weakly: a reference back kept every topology iteration's
     # hierarchy (GPU memory) until Python's cycle collector ran, and a fine result's check no longer fit;

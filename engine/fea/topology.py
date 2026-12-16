@@ -548,11 +548,16 @@ def _gap_cells(space, grid, phi, conditions, keep_fill, gap, reach, xp, cache):
 
 def topology_key(space, conditions, material, keep, min_thickness, skin, keep_body, avoid_body, detail, h=None,
                  max_thickness=0.0, members=MEMBERS[0], gap=0.0, smoothness=0.0, symmetry="none", coarse=False,
-                 prefer_body=None, prefer_strength=0.0, prune=False, max_section=0.0, extrude="none"):
+                 prefer_body=None, prefer_strength=0.0, prune=False, max_section=0.0, extrude="none", allow=0.0):
     """Fingerprint of everything an optimization's result depends on (without a max thickness, a max section, a
-    gap, smoothness, symmetry, a coarse start, a guide, pruning or an extrude direction the same as before they
-    existed, so earlier results stay valid)."""
+    gap, smoothness, symmetry, a coarse start, a guide, pruning, an extrude direction or a stress limit the same as
+    before they existed, so earlier results stay valid). `allow` (MPa, > 0): strength mode, where Keep %, Smoothness,
+    Prefer and pruning do nothing (not in the key)."""
     extra = (float(max_thickness),) if max_thickness else ()
+    if allow > 0:
+        from .strength import identity
+        extra += (("strength", float(allow), *identity()),)
+        keep, smoothness, prefer_body, prune = 0.0, 0.0, None, False
     if extrude != "none":   # (members and max section do nothing then: not in the key)
         extra += (("extrude", extrude),)
         members, max_section = MEMBERS[0], 0.0
@@ -584,10 +589,14 @@ def topology_key(space, conditions, material, keep, min_thickness, skin, keep_bo
 def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0, keep_body=None, avoid_body=None,
             detail="draft", xp=np, cache=None, volume=None, h=None, max_thickness=0.0, members=MEMBERS[0],
             gap=0.0, smoothness=0.0, symmetry="none", prefer_body=None, prefer_strength=0.0, prune=False,
-            max_section=0.0, extrude="none"):
+            max_section=0.0, extrude="none", allow=0.0):
     """The optimization problem. `xp` may be a function giving numpy or cupy for a number of elements.
-    `prune`: dead ends are kept empty as they show (`Optimizer._prune`). `extrude`: see EXTRUDE."""
-    if not 0 < keep < 100:
+    `prune`: dead ends are kept empty as they show (`Optimizer._prune`). `extrude`: see EXTRUDE. `allow` (MPa, >
+    0): strength mode (`strength.StrengthOptimizer`), where Keep % means nothing (its target is the whole space)."""
+    strength = allow > 0
+    if strength:
+        keep = 100.0
+    elif not 0 < keep < 100:
         raise ConditionError("Keep % must be between 0 and 100")
     if gap < 0:
         raise ConditionError("the gap must be 0 or more")
@@ -658,7 +667,7 @@ def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0,
     if full is not None:
         full, _ = _drop_loose(full, fixed, loaded)
         left = float(phi.sum()) / float(full.sum())
-        if keep / 100 > 0.97 * left:
+        if keep / 100 > 0.97 * left and not strength:
             raise ConditionError(f"with a gap of {gap:g} mm only {100 * left:.0f}% of the design space is left: "
                                  f"lower Keep % or the gap")
         notes.append(f"gap {gap:g} mm: {100 * (1 - left):.0f}% of the design space along its faces is kept empty")
@@ -685,7 +694,7 @@ def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0,
     total = float((phi if full is None else full).sum())  # Keep % stays a share of the whole design space
     target = keep / 100.0
     solid_share = float(phi[solid].sum()) / total
-    if solid_share >= target:
+    if solid_share >= target and not strength:
         cure = (f", or lower Min thickness (the skin is never thinner than it, {reach:g} mm)" if reach > max(skin, h)
                 else ", or make Skin thinner" if skin > h else ", or use a finer Detail (it is one element thick)")
         raise ConditionError(f"the solid skin at supports and loads (and Keep) is already {100 * solid_share:.0f}% "
@@ -809,6 +818,7 @@ class Optimizer:
         xp = p.xp
         self.KE = stiffness(problem.material.nu)
         self.precision = p.dtype # the multigrid's (see _solve)
+        self.solve_tol = SOLVE_TOL   # (the strength mode's stresses need a tighter one)
         self.local_max = None    # max thickness: the fullest neighbourhood in the last iteration
         self.section_max = None  # max section: the same of its neighbourhoods
         self.moves = None        # max section: each design variable's move limit (TURN_SHRINK)
@@ -918,10 +928,10 @@ class Optimizer:
 
         def solved(H, k, force):
             try:
-                return H.solve(force, u0=None if u0 is None else u0[k], tol=SOLVE_TOL, callback=callback,
+                return H.solve(force, u0=None if u0 is None else u0[k], tol=self.solve_tol, callback=callback,
                                maxiter=WARM_MAXITER if power else 1000)
             except NotConverged as err:
-                if power or H.dtype != np.float64 or not err.residual <= SOLVE_NEAR * SOLVE_TOL:
+                if power or H.dtype != np.float64 or not err.residual <= SOLVE_NEAR * self.solve_tol:
                     raise
                 return err.u, err.iterations, err.residual
 

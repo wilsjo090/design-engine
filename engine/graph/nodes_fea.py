@@ -16,6 +16,7 @@ from .. import backend, facemask, trace
 from .. import fields as F
 from ..cache import load_topology, memory_limit, memory_room, save_topology
 from ..fea import analysis as FA
+from ..fea import strength as ST
 from ..fea import topology as T
 from ..fea.materials import PRESETS, custom
 from ..fea.model import (DETAIL, DIRECTIONS, LOAD_KINDS, OFFSET_KINDS, Condition, ConditionError, Conditions,
@@ -561,6 +562,12 @@ LIVE_EVERY = 3          # iterations between shapes shown in the 3D view while o
 # 47k elements: 0.3 s per iteration on the GPU, 1.0 s on the CPU)
 TOPOLOGY_GPU_MIN = 10_000
 CHECKPOINT_EVERY = 5    # iterations between saved states (Stop, a crash or a restart lose at most this)
+OVER_LIMIT = ("Optimize for strength: the highest stress stays over the limit, {top:.3g} MPa where {allow:.3g} is "
+              "allowed, however much material the optimizer adds: no shape in this design space holds it at this "
+              "detail. A lower Safety factor, a stronger material, a larger design space (or a thicker Skin, if the "
+              "stress is high just past it) help")
+SAFETY_NEAR = 1.15      # Optimize for strength: a finished part's safety factor further than this x off the one
+                        # asked gets a hint on the card (what to type to come nearer)
 FILLET_SIZE = 3.0 * (2.0 - math.sqrt(2.0))   # a G2 blend this x a radius wide is as deep as a round fillet of it
 _TOPO_RESULTS = OrderedDict()  # (key, iteration, done, ...) -> (body, density, check): building them takes a while
 
@@ -578,10 +585,19 @@ def _validate(material, conditions):
 def _optimize(key, body, volume, conditions, material, keep, min_thickness, skin, keep_body, avoid_body, detail,
               state, max_thickness=0.0, members="plates and struts", gap=0.0, smoothness=0.0, symmetry="none",
               coarse=False, prefer_body=None, prefer_strength=0.0, prune=False, max_iterations=T.MAX_ITERATIONS,
-              max_section=0.0, extrude="none"):
+              max_section=0.0, extrude="none", allow=0.0):
     """Run (or continue) the optimization, saving its state as it goes; with `coarse`, on the coarser
     details first (`T.levels`), each handing its design over to the next; with `prune`, dead ends kept
-    empty as they show; at most `max_iterations` in all. Returns the final state."""
+    empty as they show; at most `max_iterations` in all. `allow` (MPa, > 0): strength mode, the lightest design
+    whose stress stays under it (`strength.StrengthOptimizer`). Returns the final state."""
+    strength = allow > 0
+    per_element = TOPOLOGY_GPU_BYTES_PER_ELEMENT
+    if strength:   # (adjoints, stresses and their loads per load case)
+        per_element += ST.GPU_BYTES_PER_CASE * len(conditions.cases())
+
+    def optimizer(problem, *args, **kwargs):
+        return (ST.StrengthOptimizer(problem, allow, *args, **kwargs) if strength
+                else T.Optimizer(problem, *args, **kwargs))
     levels = T.levels(body, detail, coarse, volume, min_thickness, max_thickness,
                       max_section if extrude == "none" else 0.0)   # (Extrude along turns Max section off)
     if state is None:
@@ -597,24 +613,30 @@ def _optimize(key, body, volume, conditions, material, keep, min_thickness, skin
         level, last = levels[i], i == len(levels) - 1
         try:
             problem = T.prepare(body, conditions, material, keep, min_thickness, skin, keep_body, avoid_body, level,
-                                xp=lambda n: _array_module(n, TOPOLOGY_GPU_MIN, TOPOLOGY_GPU_BYTES_PER_ELEMENT),
+                                xp=lambda n: _array_module(n, TOPOLOGY_GPU_MIN, per_element),
                                 cache=ARRAY_CACHE, volume=volume,
                                 max_thickness=max_thickness, members=members, gap=gap, smoothness=smoothness,
                                 symmetry=symmetry, prefer_body=prefer_body, prefer_strength=prefer_strength,
-                                prune=prune, max_section=max_section, extrude=extrude)
+                                prune=prune, max_section=max_section, extrude=extrude, allow=allow)
         except ConditionError as err:
             raise GraphError(str(err)) from err
-        if handover is None:
-            resume = state is not None and tuple(state["x"].shape) == tuple(problem.grid.shape)
-            check_cancel()   # (preparing a fine problem takes ~30 s)
-            opt = T.Optimizer(problem, state if resume else None, max_iterations,
-                              callback=lambda it, r: check_cancel())
-            how = f"continuing at iteration {opt.iteration}" if resume else "starting"
-        else:
-            check_cancel()
-            opt = T.Optimizer(problem, max_iterations=max_iterations,
-                              callback=lambda it, r: check_cancel()).take_over(handover)
-            how = f"continuing at iteration {opt.iteration} on finer elements"
+        try:
+            if handover is None:
+                resume = state is not None and tuple(state["x"].shape) == tuple(problem.grid.shape)
+                check_cancel()   # (preparing a fine problem takes ~30 s)
+                opt = optimizer(problem, state if resume else None, max_iterations,
+                                callback=lambda it, r: check_cancel())
+                how = f"continuing at iteration {opt.iteration}" if resume else "starting"
+            else:
+                check_cancel()
+                opt = optimizer(problem, max_iterations=max_iterations,
+                                callback=lambda it, r: check_cancel()).take_over(handover)
+                how = f"continuing at iteration {opt.iteration} on finer elements"
+        except ConditionError as err:
+            raise GraphError(str(err)) from err
+        if strength:
+            how += (f": the lightest shape whose stress stays under {allow:.3g} MPa in every load case, from the "
+                    f"whole design space")
         if len(levels) > 1:
             opt.level = level
         device = "GPU" if problem.xp is not np else "CPU"
@@ -637,7 +659,11 @@ def _optimize(key, body, volume, conditions, material, keep, min_thickness, skin
             if o.iteration % CHECKPOINT_EVERY == 0:
                 with trace.span("checkpoint", item=o.iteration):
                     save_topology(key, **o.state(stopped=True))
-            if o.iteration % 10 == 0:
+            if o.iteration % 10 == 0 and strength:
+                report_message(f"iteration {o.iteration}: {100 * kept:.1f}% kept, highest stress on the elements "
+                               f"{o.records[-1][0]:.3g} MPa (limit {allow:.3g}), projection sharpness {o.beta:g} "
+                               f"({seconds:.1f} s per iteration)")
+            elif o.iteration % 10 == 0:
                 local = (f", fullest neighbourhood {100 * o.local_max:.0f}% (max {100 * T.LOCAL_SHARE:.0f}%)"
                          if o.local_max is not None else "")
                 if o.section_max is not None:
@@ -675,7 +701,9 @@ def _optimize(key, body, volume, conditions, material, keep, min_thickness, skin
     final = opt.state()
     save_topology(key, **final)
     report_message(f"Topology Optimization done in {time.perf_counter() - t0:.0f} s: {opt.summary()}")
-    if opt.history and opt.history[-1][1] < keep / 100 - 0.01:
+    if strength and opt.over_limit and opt.done:
+        report_message(OVER_LIMIT.format(top=opt.records[-1][0], allow=allow), "warning")
+    if opt.history and opt.history[-1][1] < keep / 100 - 0.01 and not strength:
         short = f"note: {100 * opt.history[-1][1]:.1f}% kept instead of {keep:g}%: "
         if problem.section_sigma or problem.local_sigma:
             raised = (f", raised from {max_thickness:g} for these elements"
@@ -696,11 +724,12 @@ def _optimize(key, body, volume, conditions, material, keep, min_thickness, skin
     return final
 
 
-def _nothing_left(state):
+def _nothing_left(state, strength=False):
     """Why Optimize has nothing to do with this saved state (`T.finished`), for the card."""
     at = int(state["iteration"])
-    return (f"Settled at iteration {at}, so there is nothing left to optimize. Change Keep, a thickness, Detail, or the "
-            f"supports and loads to run it again (Smoothing and Show need no new run)." if T.settled(state) else
+    what = "the Safety factor" if strength else "Keep"
+    return (f"Settled at iteration {at}, so there is nothing left to optimize. Change {what}, a thickness, Detail, or "
+            f"the supports and loads to run it again (Smoothing and Show need no new run)." if T.settled(state) else
             f"Stopped at Max iterations ({at}): raise it to go on.")
 
 
@@ -725,22 +754,66 @@ BAR_SQUARE = (0.7, 1.6)    # a bar laid by its joints is this many times as wide
 BAR_TWIST = 2.5    # degrees per mm: a member turns from one joint's plane to the other's at most this fast, over half its length
 BAR_TURN = (0.15, 0.4)     # of a member's length: where it turns from one joint's plane to the other's, from each end
 BAR_LIFT = 0.35   # x a bar's width: a member's line that leaves its plane by less than this is laid in it
+BAR_STUB = 2.0    # a member shorter than this x its larger side is a stub ...
+BAR_STUBS = 0.3   # ... and with more than this share of the members' length in stubs the shape is a web, not a frame of
+                  # bars: the optimized shape is shown (the wall bracket at Max thickness 4: 136 members, 48% of their
+                  # length in stubs, drawn as bars a tangle; the brackets 3-10%)
 BAR_PAST = 0.3   # mm: ... and its inner face this far past the hollow's, which cuts it (short of it by a hair, a slot
                   # between the two was left under Keep; in one plane with it, an edged cut made stripes)
 PICOGK_SIDE = 16  # Joints PicoGK: the thinnest bar's smaller side is this many of PicoGK's voxels (bolted bracket 0.26 mm) ...
 PICOGK_VOXEL = (0.1, 1.0)    # mm: ... at least and at most
 PICOGK_TOLERANCE = 0.04      # x the voxel: PicoGK's mesh is reduced within this (`meshing.reduce`)
-ROOM_REACH = 60.0  # mm: Section round, how far `_bars`' room looks for the design space's far face
-PICOGK_VERSION = 2           # (in the key of the meshes kept on the SSD: raise it when they change)
+ROOM_REACH = 60.0  # mm: how far `_bars`' room looks for the design space's far face (Joints PicoGK)
+PICOGK_VERSION = 3           # (in the key of the meshes kept on the SSD: raise it when they change)
+
+
+def _settler(held, start, voxel):
+    """`B.trace`'s settle(points, reach): a joint held by a boss or Keep (`held`: bool samples `voxel` mm apart
+    from `start`) comes to rest in the body's middle nearest by, at most `reach` ((n,) mm) away: up the distance
+    from the body's surface to its ridge, a boss's axis or the middle of a plate (every bar at a boss then ends on
+    its axis, and the eye has one outline). Signed, negative outside: the trace puts a held joint on the last free
+    sample before the body, up to a sample or two outside it where a thin wall's samples are sparse, and there the
+    distance inside was a flat 0, so the joint stayed (at detail fine a leg's eye: its bar was then laid in its
+    plane whole, as an end in no boss, and its square end stood 9 mm beside the ring)."""
+    held = np.asarray(held, dtype=bool)
+    core = ndimage.distance_transform_edt(held)
+    if held.any():
+        core -= ndimage.distance_transform_edt(~held)
+    core = (core * voxel).astype(np.float32)
+    start = np.asarray(start, dtype=np.float64)
+    gradient = np.gradient(core, voxel)
+
+    def at(array, points):
+        return ndimage.map_coordinates(array, ((np.asarray(points) - start) / voxel).T, order=1, mode="nearest")
+
+    def settle(points, reach):
+        points, gone = np.array(points, dtype=np.float64), np.zeros(len(points))
+        reach = np.broadcast_to(np.asarray(reach, dtype=np.float64), gone.shape)
+        height, step = at(core, points), 0.5 * voxel
+        for _ in range(int(float(np.max(reach, initial=0.0)) / step) + 1):
+            g = np.stack([at(d, points) for d in gradient], axis=1)
+            size = np.linalg.norm(g, axis=1, keepdims=True)
+            there = points + step * np.where(size > 1e-6, g / np.maximum(size, 1e-6), 0.0)
+            higher = at(core, there)
+            go = (higher > height + 1e-3 * voxel) & (gone + step <= reach)
+            if not go.any():
+                break
+            points[go], height[go] = there[go], higher[go]
+            gone[go] += step
+        return points
+    return settle
 
 
 def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, edge, edge_shape="round",
-                 section="square", room=None):
-    """Joints PicoGK: the bars as straight-sided tubes and a convex node per joint (`B.square_tubes`), their edges
+                 section="square", room=None, space=None):
+    """Joints PicoGK: the bars as straight-sided tubes laid out from their joints (`B.square_tubes`: a planar
+    joint's bars flush in its plane, a convex node at a joint in space), their edges
     broken by `edge` mm as `edge_shape` (Edges), or with `section` round as round beams of the same area
     (`B.round_beams`, PicoGK's Lattice), made voxels by PicoGK, joined and every inside corner rounded by `radius`
     mm (a closing, `picogk.closed_mesh`), as the distance
-    to that mesh; `room(points)` says how thick the design space is round the round beams (`B.round_beams`) (exact `FILLET_SIZE` x the radius + `edge` + 1 mm out, as far as the bosses' blend and the edges
+    to that mesh; `room(points, ways)` says where the design space's faces lie round the round bars, which are
+    fitted into it (`B.round_beams`), and `space(points)` gives the design space's distance and gradient, to fit the
+    square ones by their corners (`B.square_tubes`; None: not, as in walls, where the faces are meant to cut them) (exact `FILLET_SIZE` x the radius + `edge` + 1 mm out, as far as the bosses' blend and the edges
     read it). The mesh is kept on the SSD by what it is made of."""
     import hashlib
     import trimesh
@@ -750,22 +823,25 @@ def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, ed
     beams = B.round_beams(a, b, normal, width, width_b, thick, member, room=room) if section == "round" else None
     if beams is not None and len(beams):     # (the thinnest beam's diameter)
         side = 2.0 * float(beams[:, 6:].min())
+    # (the tubes are made first: fitted into the design space by `room`, they depend on more than the bars)
+    meshes = [] if section == "round" else B.square_tubes(a, b, normal, width, width_b, thick, member, joints,
+                                                          edge=float(edge), edge_shape=edge_shape, space=space)
     voxel = float(np.clip(side / PICOGK_SIDE, *PICOGK_VOXEL))
     digest = hashlib.sha1(repr((PICOGK_VERSION, B.VERSION, B.NODE_OUT, B.TUBE_TURN, B.TUBE_ROUND, picogk.VERSION, voxel,
                                 float(radius), float(edge), str(edge_shape), PICOGK_TOLERANCE, str(section),
                                 [sorted(j) for j in joints])).encode())
     for array in (a, b, normal, width, width_b, thick, member) + ((beams,) if beams is not None else ()):
         digest.update(np.ascontiguousarray(array, dtype=np.float64).tobytes())
+    for vertices_, triangles_ in meshes:
+        digest.update(np.ascontiguousarray(vertices_, dtype=np.float64).tobytes())
+        digest.update(np.ascontiguousarray(triangles_, dtype=np.int64).tobytes())
     key = ("picogk bars", digest.hexdigest())
     store = ARRAY_CACHE.disk
     vertices, triangles = store.load((*key, "vertices")), store.load((*key, "triangles"))
     if vertices is None or triangles is None:
         if section == "round":
-            meshes = []
             report_progress(0, 2, f"PicoGK: joining {len(np.unique(member))} round bars")
         else:
-            meshes = B.square_tubes(a, b, normal, width, width_b, thick, member, joints, edge=float(edge),
-                                    edge_shape=edge_shape)
             report_progress(0, 2, f"PicoGK: joining {len(meshes)} bars and joints")
         try:
             vertices, triangles = picogk.closed_mesh(meshes, voxel, float(radius), cancel=check_cancel, beams=beams)
@@ -855,29 +931,35 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
         free = (at(inside, points) >= 0) | (at(depth, points) < 0)
         return np.where(free, np.inf, found[0]), np.where(free, np.inf, found[1])
 
-    # a joint held by a boss or Keep comes to rest in the body's middle nearest by: up the distance from the
-    # body's surface (inside it) to its ridge, a boss's axis or the middle of a plate
-    core = (ndimage.distance_transform_edt(held) * voxel).astype(np.float32)
+    slopes = []
 
-    def settle(points, reach):
-        points, gone = np.array(points, dtype=np.float64), np.zeros(len(points))
-        height, step = at(core, points), 0.5 * voxel
-        for _ in range(int(float(np.max(reach)) / step) + 1):
-            there = points + step * slope(core, points)
-            higher = at(core, there)
-            go = (higher > height + 1e-3 * voxel) & (gone + step <= reach)
-            if not go.any():
-                break
-            points[go], height[go] = there[go], higher[go]
-            gone[go] += step
-        return points
+    def space_at(points):
+        """Joints PicoGK, square bars (`B.square_tubes`): the design space's distance at each point (positive
+        outside), its gradient, and True where a boss or Keep is."""
+        if not slopes:
+            slopes.extend(np.gradient(inside, voxel))
+        points = np.asarray(points, dtype=np.float64)
+        return at(inside, points), np.stack([at(d, points) for d in slopes], axis=1), at(depth, points) < 0
 
+    # a joint held by a boss or Keep comes to rest in the body's middle nearest by (`_settler`)
+    settle = _settler(held, made.start, voxel)
     net = B.trace(members | held, held, made.start, voxel, size=float(size), least=float(least), cancel=check_cancel,
                   settle=settle, thick=float(walls), follow=bool(follow), normal=lambda points: slope(inside, points))
     for axis, plane in mirror:
         net = B.mirrored(net, axis, plane)
     if not len(net.a):
         return None, "none"
+    # a web of members as short as they are wide is no frame of bars: drawn as bars it was a tangle
+    span_ = np.where(net.span > 0, net.span, 0.0) if walls <= 0 else np.zeros(len(net.a))
+    length_, stubs_ = 0.0, 0.0
+    for m in np.unique(net.branch):
+        of = np.flatnonzero(net.branch == m)
+        long_ = float(np.linalg.norm(net.b[of] - net.a[of], axis=1).sum())
+        side_ = float(np.median(np.maximum(0.5 * (net.width_a[of] + net.width_b[of]), span_[of])))
+        length_ += long_
+        stubs_ += long_ if long_ < BAR_STUB * side_ else 0.0
+    if stubs_ > BAR_STUBS * length_:
+        return None, "stubs"
     a, b = net.a.copy(), net.b.copy()
     normal = B.normals(a, b, slope(inside, 0.5 * (a + b)))
     # a member's pieces lie in one plane where they nearly do (each piece's own normal and depth left the
@@ -1214,7 +1296,9 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
         flat_a=flat_a, flat_b=flat_b, curves=curves, fills=fills, seams=seams)
     if joints == "PicoGK":
         field = _picogk_bars(a, b, normal, width, width_b, thick, net.branch, meeting,
-                             float(np.median(radius)), edge, edge_shape, section, room=room)
+                             float(np.median(radius)), edge, edge_shape, section,
+                             room=room if walls <= 0 else None,     # (in walls the faces cut the bars)
+                             space=space_at if walls <= 0 else None)
     else:
         field = drawn()
     if lofted and joints != "PicoGK" and BAR_FILL and made_.joints:
@@ -1406,6 +1490,11 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
         low, high = about.width
         wide = f"{low:.2g} mm" if high - low < 0.05 else f"{low:.2g} to {high:.2g} mm"
         tips = " · ".join(t for t in (tips, f"drawn as {about.bars} bar{'s' if about.bars != 1 else ''} {wide} wide") if t)
+    elif members_as == "bars" and made.metadata.get("no_bars") == "stubs":
+        warnings = [*warnings, "Members as bars: most of this part's members are about as short as they are wide (a "
+                               "web, not a frame), so drawn as bars it is a tangle and the optimized shape is shown. "
+                               "Bars suit fewer, longer members: a larger Max thickness (or none), a Min thickness, or "
+                               "a lower Keep %"]
     elif members_as == "bars" and made.metadata.get("no_bars") == "loose":
         warnings = [*warnings, "Members as bars: drawn as bars this part falls apart (its members are plates, or "
                                "shorter than a bar is wide), so the optimized shape is shown. Bars suit a shape "
@@ -1424,6 +1513,7 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                       "thickness gives it more to reach them with")
     checked = (" · ".join(t for t in (trimmed, grown, tips, text) if t), [*missed, *warnings])
     fields = analysis.fields if analysis is not None else None
+    out.safety = float(analysis.report["min_safety"]) if analysis is not None else None   # (strength's hint)
     _TOPO_RESULTS[memo_key] = (out, rho, checked, fields)
     while len(_TOPO_RESULTS) > 4:
         _TOPO_RESULTS.popitem(last=False)
@@ -1437,8 +1527,24 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
        Port("material", "material", doc="From Material or Custom Material."),
        Port("conditions", "conditions", label="Supports & loads",
             doc="From Fixed Faces and Load (chained with Add to), picked on the design space's faces."),
-       Port("keep", "number", 30.0, label="Keep", unit="%", slider=(0, 100),
+       Port("goal", "text", "stiffness", choices=["stiffness", "strength"], label="Optimize for",
+            doc="stiffness = the stiffest shape that keeps Keep % of the design space (with load cases: stiff in "
+                "each). strength = the lightest shape whose stress stays under the material's strength / Safety "
+                "factor in every load case: the mass follows from the loads. It pays most when the load cases differ "
+                "a lot (a clevis pulled up, at 45 degrees and shoved sideways: 11-20% lighter for the same safety "
+                "factor); with one load case, or many alike, it comes out about as light as stiffness at the right "
+                "Keep %, and it is less stiff for its mass. It takes about 5 times as long (an extra solve per load "
+                "case, 150-300 iterations: 5-6 minutes at medium on the GPU). The stress it limits is its own "
+                "reading on its elements, before smoothing and fillets: the note gives the finished part's safety "
+                "factor, and what to type to come nearer the one asked."),
+       Port("keep", "number", 30.0, label="Keep", unit="%", slider=(0, 100), when={"goal": ["stiffness"]},
             doc="How much of the design space's mass to keep, %. Less = lighter but bendier."),
+       Port("safety", "number", 2.0, label="Safety factor", unit="×", slider=(1, 5), when={"goal": ["strength"]},
+            doc="Optimize for strength: the stress may reach the material's strength divided by this, in every load "
+                "case (PETG, 45 MPa, at 2: 22.5 MPa). Higher = safer and heavier. Not limited within 2 elements of "
+                "the faces of supports and loads (a bolt hole's rim, where no shape lowers it: Skin holds those), so "
+                "the finished part can read lower there; sharp inside corners of the design space read higher than "
+                "any shape makes them (round them in CAD)."),
        Port("min_thickness", "number", 0.0, label="Min thickness", unit="mm", zero="auto",
             doc="Thinnest member, mm (thicker members print better). 0 = automatic: 3 elements, and never less than "
                 "that. It holds on the final shape, after Smoothing: members that come out thinner are thickened (the "
@@ -1474,7 +1580,7 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                 "that lay flat against a face moves in by the gap but stays a flat plate (the outermost place is the "
                 "stiffest for it); to break plates up use Max thickness with Members: struts only, or model a rounded "
                 "design space. 0 = off. Keep % stays a share of the whole design space."),
-       Port("smoothness", "number", 0.0, advanced=True, zero="off", slider=(0, 2),
+       Port("smoothness", "number", 0.0, advanced=True, zero="off", slider=(0, 2), when={"goal": ["stiffness"]},
             doc="While optimizing: weighs the part's surface area against its stiffness, so it makes fewer, rounder "
                 "members and cleaner webs (it minimizes compliance x surface^Smoothness). 0 = off, 0.5 = a good start, "
                 "1 = strong, at most 2. Key box: 0.5 = 9% less surface for 2% less stiffness, 1 = 14% for 7%; with "
@@ -1506,11 +1612,11 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
             doc="Optional: a body that is always solid (a boss, a mounting tab)."),
        Port("avoid_body", "implicit", optional=True, label="Avoid",
             doc="Optional: a body that must stay empty (room for a screw head, a cable, another part)."),
-       Port("prefer_body", "implicit", optional=True, label="Prefer", advanced=True,
+       Port("prefer_body", "implicit", optional=True, label="Prefer", advanced=True, when={"goal": ["stiffness"]},
             doc="Optional: a guide body (e.g. a Ball, a Bar along the path a member should take, or a body from "
                 "your STEP file). The optimizer prefers to put material there, softly: members grow to it and "
                 "merge as it shapes them, so it stays organic, not a copy of the guide."),
-       Port("prefer_strength", "number", 0.5, label="Prefer strength", advanced=True,
+       Port("prefer_strength", "number", 0.5, label="Prefer strength", advanced=True, when={"goal": ["stiffness"]},
             doc="How strongly to follow Prefer: 0.5 = a nudge (wall bracket: a ball filled at no stiffness cost), "
                 "1 = firm, 2 = very firm (it bulges round the guide, 7% less stiff). Negative = keep material "
                 "away from it, softly (unlike Avoid, which keeps it exactly empty)."),
@@ -1604,14 +1710,15 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                 "the dead ends empty, so the material goes to members that carry (bolted bracket: 23% stiffer); "
                 "what the last iterations leave is cut off the finished part (the note says how many; supports, "
                 "loads and their skin stay). keep = the optimizer's shape as it is. A result optimized with the "
-                "other setting is not reused: press Optimize."),
-       Port("max_iterations", "int", T.MAX_ITERATIONS, label="Max iterations", advanced=True,
-            doc="The most iterations an optimization runs (in all, with Start coarse). It stops earlier when the "
-                "design no longer changes; the note says when it stopped here instead, still changing. Raise it "
-                "and press Optimize: the run goes on from where it stopped (no start over). Each fine iteration "
-                "takes 1-3 s on the GPU. More is not always better: when Keep % does not fit (Max thickness), the "
-                "design keeps shifting instead of settling (bolted bracket: no better at 200 than at 125, with "
-                "Dead ends: remove worse)."),
+                "other setting is not reused: press Optimize. Optimize for strength empties what carries nothing "
+                "by itself (it saves material), so there only the finished part is trimmed."),
+       Port("max_iterations", "int", 0, label="Max iterations", advanced=True, zero="auto",
+            doc="The most iterations an optimization runs (in all, with Start coarse); 0 = auto: 125, for "
+                "strength 300. It stops earlier when the design no longer changes; the note says when it stopped "
+                "here instead, still changing. Raise it and press Optimize: the run goes on from where it stopped "
+                "(no start over). Each fine iteration takes 1-3 s on the GPU. More is not always better: when "
+                "Keep % does not fit (Max thickness), the design keeps shifting instead of settling (bolted "
+                "bracket: no better at 200 than at 125, with Dead ends: remove worse)."),
        Port("show", "text", "shape", choices=["shape", *SHOW],
             doc="What colours the optimized part in the 3D view: shape = plain; stress (von Mises, MPa), safety "
                 "factor or displacement (mm) of the part as shown, from the same Static Analysis as the safety "
@@ -1628,17 +1735,24 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
 def topology(space, material, conditions, keep, min_thickness, skin, keep_body, avoid_body, detail, compute=0,
              stamp=0, max_thickness=0.0, members="plates and struts", smoothing=T.SMOOTHING, gap=0.0,
              smoothness=0.0, symmetry="none", coarse_start="yes", prefer_body=None, prefer_strength=0.5,
-             dead_ends="remove", max_iterations=T.MAX_ITERATIONS, show="shape", max_section=0.0, extrude="none",
+             dead_ends="remove", max_iterations=0, show="shape", max_section=0.0, extrude="none",
              fillet=0.0, even=T.EVEN, edge=0.0, edge_shape="round", walls=0.0, members_as="optimized",
-             bar_size=0.0, bar_form="follow", bar_joints="lofted", bar_section="square"):
-    """The stiffest shape for a given mass: keeps Keep % of the design space where the loads need it.
+             bar_size=0.0, bar_form="follow", bar_joints="lofted", bar_section="square", goal="stiffness",
+             safety=2.0):
+    """The stiffest shape for a given mass, keeping Keep % of the design space where the loads need it; or
+    (Optimize for: strength) the lightest shape whose stress stays under the material's strength / Safety factor.
     Press Optimize on the node (it takes a while; the shape grows in the 3D view, Stop keeps the
     shape so far). Previews show the last result for these settings."""
     _validate(material, conditions)
     body, volume, _ = _part(space)
     if detail not in DETAIL:
         raise GraphError(f"detail must be one of: {', '.join(DETAIL)}")
-    if not 0 < keep < 100:    # (also before Optimize: a preview took Keep 0 and 150 without a word)
+    if goal not in ("stiffness", "strength"):
+        raise GraphError("optimize for must be stiffness or strength")
+    strength = goal == "strength"
+    if strength and not 1 <= safety <= 100:
+        raise GraphError("the safety factor must be between 1 and 100")
+    if not strength and not 0 < keep < 100:    # (also before Optimize: a preview took Keep 0 and 150 without a word)
         raise GraphError("Keep % must be between 0 and 100")
     if max_thickness < 0 or min_thickness < 0:
         raise GraphError("thicknesses must be 0 or more")
@@ -1673,8 +1787,9 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
         raise GraphError(f"show must be one of: shape, {', '.join(SHOW)}")
     if dead_ends not in ("remove", "keep"):
         raise GraphError("dead ends must be remove or keep")
-    if not 10 <= max_iterations <= 2000:
-        raise GraphError("max iterations must be between 10 and 2000")
+    if max_iterations and not 10 <= max_iterations <= 2000:
+        raise GraphError("max iterations must be 0 (auto) or between 10 and 2000")
+    max_iterations = int(max_iterations) or (ST.MAX_ITERATIONS if strength else T.MAX_ITERATIONS)
     if not 0 <= walls <= 1000:
         raise GraphError("walls must be 0 or more (mm)")
     if members_as not in ("optimized", "bars"):
@@ -1693,17 +1808,21 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
     if walls > 0:   # (an Avoid body like any other: in the topology key through its own)
         hollow = _hollow(space, float(walls), keep_body, conditions, float(skin), float(min_thickness))
         avoid_body = hollow if avoid_body is None else F.union(avoid_body, hollow)
-    prune = dead_ends == "remove"
+    allow = 0.0
+    if strength:   # (Keep %, Smoothness, Prefer and pruning while optimizing are the stiffness mode's)
+        allow = float(material.strength) / float(safety)
+        keep, smoothness, prefer_body = 0.0, 0.0, None
+    prune = dead_ends == "remove" and not strength
     setup = dict(max_thickness=max_thickness, members=members, gap=gap, smoothness=smoothness, symmetry=symmetry,
                  coarse=coarse, prefer_body=prefer_body, prefer_strength=prefer_strength, max_section=max_section,
-                 extrude=extrude)
+                 extrude=extrude, allow=allow)
     args = (body, conditions, material, keep, min_thickness, skin, keep_body, avoid_body, detail)
     key = T.topology_key(*args, **setup, prune=prune)
     state = load_topology(key)
     finished = None
     if state is not None and T.finished(state, max_iterations):
         # (said before the result is built: minutes on a fine grid, with Optimize doing nothing a designer can see)
-        finished = _nothing_left(state)
+        finished = _nothing_left(state, strength)
         report_finished(finished)
         if compute:
             report_message(f"Topology Optimization: {finished}")
@@ -1711,11 +1830,12 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
         try:
             state = _optimize(key, body, volume, conditions, material, keep, min_thickness, skin, keep_body,
                               avoid_body, detail, state, max_thickness, members, gap, smoothness, symmetry, coarse,
-                              prefer_body, prefer_strength, prune, int(max_iterations), max_section, extrude)
+                              prefer_body, prefer_strength, prune, int(max_iterations), max_section, extrude,
+                              allow)
         except NotConverged as err:
             raise GraphError(f"{err}: is the part held well enough? A part that can turn about its supports has no "
                              f"answer, and a very slender one may need a finer Detail") from err
-        finished = _nothing_left(state) if T.finished(state, max_iterations) else None
+        finished = _nothing_left(state, strength) if T.finished(state, max_iterations) else None
     unpruned = ""
     if state is None and prune:   # optimized before dead ends were pruned while optimizing: shown, trimmed
         state = load_topology(T.topology_key(*args, **setup))
@@ -1738,7 +1858,7 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
                                 cache=ARRAY_CACHE, volume=volume, max_thickness=max_thickness, members=members,
                                 gap=gap, smoothness=smoothness, symmetry=symmetry, prefer_body=prefer_body,
                                 prefer_strength=prefer_strength, prune=prune, max_section=max_section,
-                                extrude=extrude)
+                                extrude=extrude, allow=allow)
             if tuple(problem.grid.shape) != tuple(saved["x"].shape):
                 return None
             field = T.members_field(problem, saved["x"])
@@ -1762,14 +1882,27 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
     history = np.asarray(state["history"]).reshape(-1, 4)
     line = T.summary([tuple(r) for r in history], float(state["full_compliance"]), int(state["iteration"]),
                      float(state["compliance"]) if "compliance" in state else None)
-    if len(history) and (max_thickness > 0 or max_section > 0) and history[-1][1] < keep / 100 - 0.01:
+    if strength:
+        line += f" · {ST.stress_line(state)}"
+    elif len(history) and (max_thickness > 0 or max_section > 0) and history[-1][1] < keep / 100 - 0.01:
         limit = "max section" if max_section else "max thickness"
         line += f" (Keep {keep:g}%: the {limit}{' with Smoothness' if smoothness else ''} leaves room for no more)"
     if "dead_ends" in state and int(state["dead_ends"]):
         line += f" · {int(state['dead_ends'])} dead ends kept empty while optimizing"
     if checked:
         line += f" · {checked}"
+    got = getattr(out, "safety", None)
+    if strength and got is not None and bool(state["done"]) and not 1 / SAFETY_NEAR <= got / safety <= SAFETY_NEAR:
+        # (what the optimizer limits is its elements' stress, before smoothing, fillets and Edges, read at their
+        # centres away from supports and loads: FINDINGS "Optimize for strength")
+        better = f"a Safety factor of about {safety * safety / got:.2g} comes nearer the {safety:g} asked"
+        line += (f" · {better}, lighter (the optimizer's elements read more stress than the finished part)"
+                 if got > safety else
+                 f" · {better}, unless the highest stress is at the faces of a support or load (not limited there: "
+                 f"a thicker Skin helps) or in a sharp inside corner of the design space (round it in CAD)")
     line += unpruned
+    if strength and ST.over_limit(state) and bool(state["done"]):
+        warnings = [*warnings, OVER_LIMIT.format(top=np.asarray(state["stress_history"])[-1][0], allow=allow)]
     for text in warnings:  # (again on every run: the analysis is kept with the shape)
         report_message(text, "warning")
     if bool(state["done"]):

@@ -20,7 +20,7 @@ const GOALS: Record<Goal, { label: string; type: string; port: string; inputs: R
 }
 const GOAL_ORDER: Goal[] = ['topology', 'frame', 'static']
 const GOAL_HINTS: Record<Goal, string> = {
-  topology: 'the stiffest shape for a given mass, grown inside the design space',
+  topology: 'the stiffest shape for a given mass (or the lightest for a safety factor), grown inside the design space',
   frame: 'the lightest frame of bars that carries the loads, inside the design space',
   static: 'how the part bends and how hard the material works: its safety factor',
 }
@@ -364,13 +364,17 @@ function LoadsStep({ made }: { made: Made }) {
 function SettingsStep({ made }: { made: Made }) {
   const r = made.result
   const detail = useStore((s) => String(valueOf(s, r, 'detail') ?? ''))
+  const strength = useStore((s) => made.goal === 'topology' && valueOf(s, r, 'goal') === 'strength')
   const run = GOALS[made.goal].run
   return (
     <>
       <Row node={made.material} port="preset" label="Material" />
       {made.goal === 'topology' && (
         <>
-          <Row node={r} port="keep" label="Keep" title="How much of the design space's mass stays: less is lighter but bendier" />
+          <Row node={r} port="goal" label="Optimize for" title="stiffness: the stiffest shape for Keep % of the mass. strength: the lightest shape whose stress stays under the material's strength / Safety factor (about 5 times as long)" />
+          {strength
+            ? <Row node={r} port="safety" label="Safety factor" title="The stress may reach the material's strength divided by this, in every load case: higher is safer and heavier" />
+            : <Row node={r} port="keep" label="Keep" title="How much of the design space's mass stays: less is lighter but bendier" />}
           <Row node={r} port="min_thickness" label="Min thickness" title="The thinnest member, for printing: empty = automatic (3 elements)" />
         </>
       )}

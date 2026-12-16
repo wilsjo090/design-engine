@@ -467,7 +467,8 @@ def _box_faces(lo, hi, axis, value):
 def test_the_report_reads_stress_at_the_surface_of_what_is_solid(beam):
     # the highest stress used to be the highest of every element with any material: slivers 2% full, whose
     # centres lie outside the part. A round bar in torsion read 14-22% too much at every detail (and a
-    # plate in bending, from the centres half an element under its faces, up to 11% too little)
+    # plate in bending, from the centres half an element under its faces, up to 11% too little). Now it is
+    # read at the surface itself, extrapolated from the elements at least half full under it (recovery.py)
     pla = PRESETS["PLA"]
     F_, L, b = 100.0, 100.0, 10.0
     part = F.body_from_mesh(beam, 2.0)
@@ -489,13 +490,55 @@ def test_the_report_reads_stress_at_the_surface_of_what_is_solid(beam):
                         Condition("load", cap(50.0, True), load="torque", amount=T, direction="+Z")))
     model = build_model(bar, twist, h=0.5)
     u, _, _ = solve(model, pla)
-    from engine.fea.analysis import SOLID, _surface_stress
+    from engine.fea import recovery as RC
     vm = element_stresses(model, pla, u)
     middle = slice(40, 60)                                    # away from the held and the loaded end
     exact = np.sqrt(3) * 1000 * T * R / (np.pi * R ** 4 / 2)
     assert vm[:, :, middle].max() > 1.1 * exact               # what the slivers say
-    read = _surface_stress(vm, model.phi, model.phi >= SOLID)[:, :, middle].max()
-    assert read == pytest.approx(exact, rel=0.04)
+    d = RC.centre_distance(bar, model.grid)
+    cells, points, _, tensors, read = RC.surface_tensors(RC.centre_tensors(model, pla, u), model.phi, d,
+                                                         model.grid.origin, model.grid.h)
+    on = read & (np.abs(points[:, 2] - 25.0) < 5.0)
+    assert np.linalg.norm(points[on, :2], axis=1) == pytest.approx(R, abs=0.01)    # on the surface
+    stress = RC.von_mises(tensors[on])
+    assert stress.mean() == pytest.approx(exact, rel=0.02)
+    assert stress.max() == pytest.approx(exact, rel=0.05)                # (1-4% scatter from point to point)
+
+
+def test_a_hole_s_stress_concentration_is_read_at_its_edge():
+    # a plate 80 x 40 x 5 with a hole D10 in tension: CalculiX (second-order tets, 0.1 and 0.2 mm at the hole: 16.607
+    # and 16.610 MPa) puts the peak at the hole's edge at 16.61 MPa (Heywood's 2 + (1 - d/W)^3 on the net section:
+    # 16.1 in plane stress). Read at element centres the voxels said 14.5 at draft detail (0.74 mm elements), 15.7 at
+    # medium; read at the surface and the hole solved again with smaller elements, within 3% (FINDINGS, "Reading
+    # stress at the surface")
+    pa12 = PRESETS["Nylon PA12"]
+    lo, hi = (0, 0, 0), (80, 40, 5)
+    plate = F.subtract(F.box((40, 20, 2.5), (80, 40, 5)), F.bar((40, 20, -10), (40, 20, 15), 5.0))
+    conds = Conditions((Condition("fixed", _box_faces(lo, hi, 0, 0.0)),
+                        Condition("load", _box_faces(lo, hi, 0, 80.0), amount=1000.0, direction="+X")))
+    coarse = static_analysis(plate, conds, pa12, h=0.74, refine=False).report
+    report = static_analysis(plate, conds, pa12, h=0.74).report
+    assert coarse["max_away"] == pytest.approx(16.61, rel=0.1)
+    assert report["max_away"] == pytest.approx(16.61, rel=0.03)
+    x, y, _ = report["max_away_at"]
+    assert abs(x - 40) < 1.0 and abs(abs(y - 20) - 5) < 0.2     # at the edge of the hole, square to the pull
+    assert report["refined"] and all(abs(s["radius"] - 5) < 1.0 for s in report["refined"])
+    assert not any(s["sharp"] for s in report["refined"])
+
+
+def test_a_sharp_inside_corner_is_told():
+    # an L of two plates without a fillet: the stress at its inside corner grows with every smaller element (no
+    # settled value; CalculiX's did the same at a crop notch), so the report says to round it
+    pa12 = PRESETS["Nylon PA12"]
+    part = F.union(F.box((20, 10, 3), (40, 20, 6)), F.box((3, 10, 20), (6, 20, 40)))
+    conds = Conditions((Condition("fixed", _box_faces((0, 0, 0), (40, 20, 6), 0, 40.0)),
+                        Condition("load", _box_faces((0, 0, 0), (6, 20, 40), 2, 40.0), amount=100.0,
+                                  direction="+X")))
+    report = static_analysis(part, conds, pa12, h=0.8).report
+    assert any(s["sharp"] for s in report["refined"])
+    assert any("sharp inside corner" in n for n in report["notes"])
+    x, _, z = report["max_away_at"]
+    assert abs(x - 6) < 0.5 and abs(z - 6) < 0.5
 
 
 def test_thin_walls_get_a_note_and_edges_their_real_fill():
@@ -573,9 +616,11 @@ def test_load_cases_act_apart_and_the_worst_counts(beam):
     assert [c["name"] for c in r["cases"]] == ["Case 1", "Case 2"] and "Case 2: max stress" in result.summary()
     for c, a in zip(r["cases"], alone):
         assert c["max_displacement"] == pytest.approx(a["max_displacement"], rel=1e-6)
-        assert c["max_away"] == pytest.approx(a["max_away"], rel=1e-6)
+        # (the hot spots solved again are those of the worst of the cases: a case's box may sit a little
+        # elsewhere than alone, and boxes are solved to recovery.SUB_TOLERANCE)
+        assert c["max_away"] == pytest.approx(a["max_away"], rel=0.01)
     assert r["max_displacement"] == pytest.approx(max(a["max_displacement"] for a in alone), rel=1e-6)
-    assert r["min_safety"] == pytest.approx(min(a["min_safety"] for a in alone), rel=1e-6)
+    assert r["min_safety"] == pytest.approx(min(a["min_safety"] for a in alone), rel=0.01)
     # without cases both act at once: it bends more than in either case
     assert static_analysis(part, Conditions((fixed, down, side)), pla, h=2.0).report["max_displacement"] > \
         r["max_displacement"]

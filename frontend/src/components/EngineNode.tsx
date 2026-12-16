@@ -186,7 +186,7 @@ function EyeIcon({ open }: { open: boolean }) {
  *  buttons say they do. */
 const OPTIMIZERS: Record<string, { run: string; stop: string }> = {
   'sim.topology': {
-    run: 'Find the stiffest shape (takes a while: the shape grows in the 3D view)',
+    run: 'Find the stiffest shape for Keep %, or the lightest for the Safety factor (Optimize for; takes a while: the shape grows in the 3D view)',
     stop: 'Stop: keeps the shape so far; Optimize continues from it',
   },
   'sim.frame': {

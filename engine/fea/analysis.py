@@ -2,10 +2,10 @@
 
 Stresses are computed at element centres with the material's full stiffness (the stress in the
 material, also in partly filled elements) and averaged to the nodes, weighted by how full the
-elements are. Result fields interpolate those nodal values trilinearly: pure functions of position,
-so slices, surface colours and block meshing treat them like any other field. Near sharp edges and
-fillets voxel stresses are approximate, and the surface value comes from element centres half an
-element inside.
+elements are; at the surface they are read where the surface is, extrapolated from the elements under
+it, and the hot spots are solved again with smaller elements (recovery.py). Result fields interpolate
+the nodal values trilinearly: pure functions of position, so slices, surface colours and block meshing
+treat them like any other field.
 """
 import time
 from collections import OrderedDict
@@ -18,20 +18,19 @@ from .. import trace
 from ..backend import to_host, xp_of
 from ..fields import Field, _digest
 from ..shared import Shared
+from . import recovery as R
 from .element import CORNERS, elasticity, stiffness, strain_matrix, von_mises
 from .model import (MAX_COARSE, MAX_COARSE_STATIC, ConditionError, active_nodes, apply_cases, element_fill,
                     element_size, estimate_volume, make_grid)
 from .solver import Hierarchy, Level, NotConverged, _slabs, gather
 
 FEA_VERSION = 3      # bump when the numerics change: results kept on the SSD are then ignored
+READING = 2          # bump when reading the stresses changes (the result fields are kept under the analysis' key)
 SAFETY_CAP = 10.0    # safety factors above this are shown as this
 SUPPORT_PEAK = 1.2   # a peak at a support this much above the stress elsewhere is called artificial
-# The report's highest stress and deflection are read from elements at least this full, the stress
-# carried on to the surface from there (`_surface_stress`). Elements the surface only clips (from 2% full)
-# have their centre outside the part: a round bar in torsion read 14-22% too much stress at every detail
-# (17.6 MPa in truth), and its deflection 6-15% too much from their outer nodes. Elements at least half
-# full alone read it right in torsion but a plate's bending stress 1 / (elements across) too low: their
-# centres lie half an element under the face (2026-11-10).
+# The report's deflection is read from elements at least this full (the stress from those under the surface,
+# recovery.MIN_FILL). Elements the surface only clips (from 2% full) have their centre outside the part: a
+# round bar in torsion read its deflection 6-15% too much from their outer nodes (2026-11-10).
 SOLID = 0.5
 FILL_SUB = 2         # samples per element side its fill is the mean of (`model.element_fill`)
 THIN_WALL = 8        # elements: walls thinner than this get a note (see `_wall_elements`)
@@ -189,31 +188,6 @@ def _wall_elements(solid, share=THIN_SHARE):
     return float(np.quantile(thinnest, share))
 
 
-def _surface_stress(vm, phi, solid):
-    """Element stresses with those of the elements at the surface carried on to the surface itself:
-    along x, y and z, where the next element out is not solid and the next one in is, the stress goes on
-    from the element's centre as it changes from that inner neighbour, as far as the surface lies (from
-    how full the element, or the one outside it, is: at most one element). Never less than the
-    element's own; 0 outside `solid`."""
-    out = np.where(solid, vm, 0.0)
-    best = out.copy()
-    for axis in range(3):
-        for step in (1, -1):
-            def shifted(a, by):          # a's neighbour `by` elements along the axis (0 / False past the grid)
-                moved = np.zeros_like(a)
-                src = [slice(None)] * 3
-                dst = [slice(None)] * 3
-                src[axis] = slice(by, None) if by > 0 else slice(None, by)
-                dst[axis] = slice(None, -by) if by > 0 else slice(-by, None)
-                moved[tuple(dst)] = a[tuple(src)]
-                return moved
-            edge = solid & ~shifted(solid, step) & shifted(solid, -step)
-            reach = np.where(phi < 1.0, phi - 0.5, 0.5 + shifted(phi, step))    # centre to surface, elements
-            carried = out + (out - shifted(out, -step)) * np.clip(reach, 0.0, 1.0)
-            np.maximum(best, np.where(edge, carried, 0.0), out=best)
-    return best
-
-
 def _neighbour_fill(values, valid, passes=2):
     """Give nodes without a value the mean of their neighbours' (a margin outside the part, so
     interpolating right at the surface does not mix in zeros)."""
@@ -246,21 +220,44 @@ def nodal_average(values, phi):
     return _neighbour_fill(np.where(valid, num / np.where(valid, den, 1), 0.0), valid)
 
 
-def nodal_field(values, grid, key, name, unit, value_range, extent):
-    """A Field interpolating nodal values (X, Y, Z) trilinearly (constant beyond the grid)."""
+def _trilinear_axes(xp, values, origin, h, axes):
+    """Nodal values (X, Y, Z) read trilinearly on the grid of these axes (constant beyond their grid)."""
+    out = values
+    for axis, coords in enumerate(axes):
+        n = out.shape[axis]
+        pos = (coords - origin[axis]) / h
+        lo = np.clip(np.floor(pos), 0, n - 2).astype(np.int64)
+        w = np.clip(pos - lo, 0.0, 1.0).astype(np.float32).reshape([-1 if a == axis else 1 for a in range(3)])
+        lo, w = xp.asarray(lo), xp.asarray(w)
+        out = xp.take(out, lo, axis=axis) * (1 - w) + xp.take(out, lo + 1, axis=axis) * w
+    return out
+
+
+def nodal_field(values, grid, key, name, unit, value_range, extent, patches=()):
+    """A Field interpolating nodal values (X, Y, Z) trilinearly (constant beyond the grid). patches: (values,
+    origin, h, lo, hi, blend) of finer grids (the submodels of hot spots), read instead within lo..hi, blended
+    in over `blend` mm from its sides."""
     shared = Shared(np.ascontiguousarray(values, dtype=np.float32), key=key)
     origin, h = np.asarray(grid.origin, dtype=np.float64), float(grid.h)
+    fine = [(Shared(np.ascontiguousarray(v, dtype=np.float32), key=f"{key}-p{i}"), np.asarray(o, dtype=np.float64),
+             float(hp), np.asarray(lo, dtype=np.float64), np.asarray(hi, dtype=np.float64), float(blend))
+            for i, (v, o, hp, lo, hi, blend) in enumerate(patches)]
 
     def fn(ctx):
         xp = ctx.xp
-        out = xp.asarray(shared.get())
-        for axis, coords in enumerate(ctx.grid.axes()):
-            n = out.shape[axis]
-            pos = (coords - origin[axis]) / h
-            lo = np.clip(np.floor(pos), 0, n - 2).astype(np.int64)
-            w = np.clip(pos - lo, 0.0, 1.0).astype(np.float32).reshape([-1 if a == axis else 1 for a in range(3)])
-            lo, w = xp.asarray(lo), xp.asarray(w)
-            out = xp.take(out, lo, axis=axis) * (1 - w) + xp.take(out, lo + 1, axis=axis) * w
+        axes = ctx.grid.axes()
+        out = _trilinear_axes(xp, xp.asarray(shared.get()), origin, h, axes)
+        for arr, o, hp, lo, hi, blend in fine:
+            inside = [np.flatnonzero((c >= lo[a]) & (c <= hi[a])) for a, c in enumerate(axes)]
+            if any(not len(i) for i in inside):
+                continue
+            part = [c[i[0]:i[-1] + 1] for c, i in zip(axes, inside)]
+            ramp = 1.0
+            for a, c in enumerate(part):
+                r = np.clip(np.minimum(c - lo[a], hi[a] - c) / max(blend, 1e-9), 0.0, 1.0).astype(np.float32)
+                ramp = ramp * xp.asarray(r.reshape([-1 if b == a else 1 for b in range(3)]))
+            at = tuple(slice(i[0], i[-1] + 1) for i in inside)
+            out[at] = out[at] * (1 - ramp) + _trilinear_axes(xp, xp.asarray(arr.get()), o, hp, part) * ramp
         return xp.ascontiguousarray(out, dtype=xp.float32)
     f = Field(fn, _digest("fea-field", key), name, range=value_range)
     f.extent = extent
@@ -298,12 +295,13 @@ class Result:
 
 
 def static_analysis(part, conditions, material, detail="medium", xp=np, cache=None, store=None, callback=None,
-                    volume=None, h=None, extent=None, cancel=None):
+                    volume=None, h=None, extent=None, cancel=None, refine=True):
     """Analyse an implicit body under `conditions`. `xp`: numpy, cupy, or a function giving one of
     them for a number of elements. `store` (a DiskCache) keeps displacements on the SSD;
     callback(iteration, residual) reports solver progress (and may raise to cancel); `cancel()` is
-    called between the other steps (it may raise to stop)."""
-    key = _digest("fea", FEA_VERSION, part.key, conditions.key, material.key, detail, h)
+    called between the other steps (it may raise to stop). refine: solve the hot spots again with
+    smaller elements (`recovery.refine`)."""
+    key = _digest("fea", FEA_VERSION, READING, part.key, conditions.key, material.key, detail, h, bool(refine))
     if key in _RESULTS:
         _RESULTS.move_to_end(key)
         return _RESULTS[key]
@@ -339,11 +337,16 @@ def static_analysis(part, conditions, material, detail="medium", xp=np, cache=No
     solid_nodes = active_nodes(np.where(solid, model.phi, 0.0))
     level = Level(grid.shape, "fine", xp.asarray(material.E * grid.h * model.phi, dtype=dtype),
                   xp.asarray(stiffness(material.nu), dtype=dtype), xp)
-    vm_e = size = None
-    cases, imbalance = [], 0.0
+    # the surface: per element it runs through, the surface point nearest its centre (recovery.py)
+    d = R.centre_distance(part, grid, xp, cache)
+    cells = R.surface_cells(d, model.phi, grid.h)
+    away_cells = ~near[tuple(cells.T)]
+    vm_e = size = points = normals = None
+    surface, sizes, imbalance = [], [], 0.0
     for name, u, force in zip(model.cases, us, model.forces):
         step()
-        stress_k = element_stresses(model, material, u)
+        S = R.centre_tensors(model, material, u)
+        stress_k = R.von_mises(S).astype(np.float64) * (model.phi > 0)
         # equilibrium check: what the supports push back with should balance the loads
         Ku = to_host(level.apply(u, masked=False))
         applied = force.reshape(-1, 3).sum(axis=0)
@@ -352,35 +355,59 @@ def static_analysis(part, conditions, material, detail="medium", xp=np, cache=No
         scale = max(np.linalg.norm(applied), 0.1 * np.linalg.norm(force.reshape(-1, 3), axis=1).sum(), 1e-30)
         imbalance = max(imbalance, float(np.linalg.norm(reaction + applied) / scale))
         del Ku
+        # the stress at the surface points (where too few elements lie under a point: its element's own)
+        _, points, normals, T, read = R.surface_tensors(S, model.phi, d, grid.origin, grid.h, cells)
+        del S
+        surface.append(np.where(read, R.von_mises(T), stress_k[tuple(cells.T)]))
+        del T
         size_k = np.linalg.norm(np.asarray(to_host(u), dtype=np.float64), axis=-1)
-        away_k = np.where(near, 0.0, _surface_stress(stress_k, model.phi, solid))
-        i_k = np.unravel_index(int(np.argmax(away_k)), away_k.shape)
-        top = float(away_k[i_k])
-        cases.append({"name": name, "max_away": top, "max_away_at": tuple(grid.origin + (np.asarray(i_k) + 0.5) * grid.h),
-                      "min_safety": material.strength / max(top, 1e-9),
-                      "max_displacement": float(np.where(solid_nodes, size_k, 0.0).max())})
+        sizes.append(float(np.where(solid_nodes, size_k, 0.0).max()))
         # with load cases: the worst of them everywhere (what the part must stand)
         vm_e = stress_k if vm_e is None else np.maximum(vm_e, stress_k)
         size = size_k if size is None else np.maximum(size, size_k)
         del stress_k, size_k
-    del level, us
+    del level
     step()
-    disp = _neighbour_fill(np.where(act, size, 0.0), act)
-    stress = nodal_average(vm_e, model.phi)
-    safety = np.minimum(material.strength / np.maximum(stress, 1e-9), SAFETY_CAP)
-
-    vm_s = _surface_stress(vm_e, model.phi, solid)
-    i_max = np.unravel_index(int(np.argmax(vm_s)), vm_s.shape)
-    max_stress = float(vm_s[i_max])
+    surface = np.stack(surface) if len(cells) else np.zeros((len(us), 0))
+    spots = (R.refine(part, conditions, material, model, us, points, normals, surface, away_cells, xp, cache, step)
+             if refine and away_cells.any() else [])
+    del us
     # Faces held perfectly rigid make an artificial stress peak at their edge, which grows with finer
     # detail (bracket: 12.8, 14.0, 21.8 MPa at draft, medium, fine). Report the highest stress
     # away from the supports too, and use it for the safety factor and the colour scale.
-    away = np.where(near, 0.0, vm_s)
-    i_away = np.unravel_index(int(np.argmax(away)), away.shape)
-    max_away = float(away[i_away]) if (~near & solid).any() else max_stress
+    cases = []
+    for k, name in enumerate(model.cases):
+        away_k = np.where(away_cells, surface[k], 0.0)
+        for spot in spots:          # a submodel's reading stands where it reaches
+            away_k[np.all((points >= spot["lo"]) & (points <= spot["hi"]), axis=1)] = 0.0
+        i = int(np.argmax(away_k)) if len(away_k) else -1
+        top, at = (float(away_k[i]), points[i]) if i >= 0 else (0.0, grid.origin)
+        for spot in spots:
+            if spot["peaks"][k] > top:
+                top, at = spot["peaks"][k], spot["where"][k]
+        cases.append({"name": name, "max_away": top, "max_away_at": tuple(float(v) for v in at),
+                      "min_safety": material.strength / max(top, 1e-9), "max_displacement": sizes[k]})
+    disp = _neighbour_fill(np.where(act, size, 0.0), act)
+    worst = surface.max(axis=0) if len(cells) else np.zeros(0)
+    stress = R.surface_nodes(nodal_average(vm_e, model.phi), cells, worst)
+    safety = np.minimum(material.strength / np.maximum(stress, 1e-9), SAFETY_CAP)
+    i_max = int(np.argmax(worst)) if len(worst) else -1
+    worst_case = max(cases, key=lambda c: c["max_away"])
+    max_stress = max(float(worst[i_max]) if i_max >= 0 else 0.0, worst_case["max_away"])
+    max_stress_at = points[i_max] if i_max >= 0 and float(worst[i_max]) >= worst_case["max_away"] else \
+        np.asarray(worst_case["max_away_at"])
+    max_away = worst_case["max_away"] if away_cells.any() else max_stress
     n_disp = np.where(solid_nodes, size, 0.0)
     elements = int((model.phi > 0).sum())
     notes = list(model.notes)
+    sharp = sorted((s for s in spots if s["sharp"] and max(s["peaks"]) >= 0.9 * max_away),
+                   key=lambda s: -max(s["peaks"]))
+    if sharp:
+        at = ", ".join(f"{v:.1f}" for v in sharp[0]["at"])
+        more = f" (and {len(sharp) - 1} more place{'s' if len(sharp) > 2 else ''} like it)" if len(sharp) > 1 else ""
+        notes.append(f"a sharp inside corner at ({at}){more}: its stress ({max(sharp[0]['peaks']):.3g} MPa read with "
+                     f"{sharp[0]['h']:.2g} mm elements) has no settled value, it grows with smaller elements; round "
+                     f"the corner (Edges, or a fillet in CAD) for a number to go by")
     # A wall whose faces fall inside elements is too stiff: its part-filled layers count as spread over
     # whole elements. Measured, faces half an element off on both sides: 20 / 10 / 5 elements across read
     # 1.5 / 5.7 / 19% too little deflection and stress; on the grids laid here plates 5.5-6.5 elements
@@ -395,21 +422,31 @@ def static_analysis(part, conditions, material, detail="medium", xp=np, cache=No
         "detail": detail, "grid": grid.describe(), "elements": elements, "h": grid.h,
         "device": "GPU" if xp is not np else "CPU", "iterations": iterations, "cached": not missing,
         "time": time.perf_counter() - t0, "material": material.name, "strength": material.strength,
-        "max_stress": max_stress, "max_stress_at": tuple(grid.origin + (np.asarray(i_max) + 0.5) * grid.h),
-        "max_away": max_away, "max_away_at": tuple(grid.origin + (np.asarray(i_away) + 0.5) * grid.h),
-        "peak_at_support": bool(near[i_max]) and max_stress > SUPPORT_PEAK * max_away,
+        "max_stress": max_stress, "max_stress_at": tuple(float(v) for v in max_stress_at),
+        "max_away": max_away, "max_away_at": worst_case["max_away_at"] if away_cells.any() else
+        tuple(float(v) for v in max_stress_at),
+        "peak_at_support": bool(i_max >= 0 and not away_cells[i_max]) and max_stress > SUPPORT_PEAK * max_away,
         "min_safety": material.strength / max(max_away, 1e-9), "max_displacement": float(n_disp.max()),
         "mass": float(model.phi.sum() * grid.h ** 3 * material.density / 1000.0),
         "load": tuple(model.forces[0].reshape(-1, 3).sum(axis=0)), "imbalance": imbalance, "notes": notes,
         # per load case, when there are Load Case nodes (the rest of the report: the worst of them)
         "cases": cases if len(cases) > 1 else [],
+        # hot spots solved again with smaller elements: where, the bend's radius, their elements, the highest stress
+        "refined": [{"at": tuple(float(v) for v in s["at"]), "radius": float(s["radius"]), "h": float(s["h"]),
+                     "peak": float(max(s["peaks"])), "sharp": bool(s["sharp"])} for s in spots],
     }
     extent = extent if extent is not None else part.bounds
-    stress_max = float(stress[act].max()) if act.any() else 0.0
+    # the hot spots' own readings where their boxes reach, blended in over one element
+    patches = [(s["nodal"], s["origin"], s["h"], s["lo"], s["hi"], grid.h) for s in spots]
+    stress_max = max([float(stress[act].max()) if act.any() else 0.0] + [max(s["peaks"]) for s in spots])
+    safety_min = min([float(safety[act].min()) if act.any() else SAFETY_CAP] +
+                     [material.strength / max(max(s["peaks"]), 1e-9) for s in spots])
     fields = {
-        "stress": nodal_field(stress, grid, key + "-vm", "von Mises stress", "MPa", (0.0, stress_max), extent),
-        "safety": nodal_field(safety, grid, key + "-sf", "safety factor", "", (float(safety[act].min()), SAFETY_CAP),
-                              extent),
+        "stress": nodal_field(stress, grid, key + "-vm", "von Mises stress", "MPa", (0.0, stress_max), extent,
+                              patches),
+        "safety": nodal_field(safety, grid, key + "-sf", "safety factor", "", (safety_min, SAFETY_CAP), extent,
+                              [(np.minimum(material.strength / np.maximum(v, 1e-9), SAFETY_CAP), *rest)
+                               for v, *rest in patches]),
         "displacement": nodal_field(disp, grid, key + "-u", "displacement", "mm", (0.0, float(n_disp.max())), extent),
     }
     # the legend's top is the report's deflection (the colours are read off a coarser grid: 4.95 on the

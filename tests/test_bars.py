@@ -619,6 +619,144 @@ def test_square_tubes_are_closed_and_a_joint_gets_a_node():
 
 
 
+def test_square_tubes_are_laid_out_from_their_joints():
+    # Three bars meeting at the origin, nearly in the xy plane, their ends up to 1 mm apart, one leaving the plane by
+    # 8 degrees: the first 6 x 4.5 lying flat (normal nearly z), the other two on their edges (normals in the plane),
+    # 4 x 5 and 5 x 6. A planar joint: they end at its middle, run into it in its plane, all as thick across it as
+    # the joint (the median of 4.5, 4 and 5: their sizes across it) and as wide as keeps their area, their faces in
+    # the plane, so the joint is flat
+    up = math.tan(math.radians(8.0))
+    a = np.array([[-30.0, 0.4, 0.3], [0.5, -0.5, 0.0], [0.0, 0.6, 0.2]])
+    b = np.array([[-0.5, 0.0, 0.5], [30.0, 0.0, 0.0], [20.0, 25.0, 25.0 * up]])
+    normal = np.array([[0.0, 0.3, 1.0], [0.0, 1.0, 0.2], [1.0, -1.0, 0.0]])
+    normal = normal / np.linalg.norm(normal, axis=1, keepdims=True)
+    width, thick = np.array([6.0, 4.0, 5.0]), np.array([4.5, 5.0, 6.0])
+    member = np.array([0, 1, 2])
+    meshes = B.square_tubes(a, b, normal, width, width, thick, member, [[(0, 1), (1, 0), (2, 0)]])
+    assert len(meshes) == 4            # three tubes and a round join where the bars leave a side open (y < 0)
+    for vertices, triangles in meshes:
+        assert _closed(vertices, triangles) and _volume(vertices, triangles) > 0
+    middle = np.mean([b[0], a[1], a[2]], axis=0)
+    ups, wides = [], []
+    for k, (vertices, _) in enumerate(meshes[:3]):
+        rings = vertices.reshape(-1, 4, 3)
+        end = rings[-1] if k == 0 else rings[0]
+        assert np.allclose(end.mean(axis=0), middle, atol=1e-6)
+        up = end[1] - end[0]              # (a section's corners: its thickness from the first to the second)
+        assert np.linalg.norm(up) == pytest.approx(4.5, abs=1e-6)                 # as thick as the joint ...
+        ups.append(up / np.linalg.norm(up))
+        wides.append(np.linalg.norm(end[1] - end[2]))
+        if k != 1:
+            assert wides[-1] * 4.5 == pytest.approx(width[k] * thick[k], rel=0.03)   # ... its area kept
+    # (the bar along +x runs on through the joint from the one along -x, 6 wide there: it widens to 6 at the joint,
+    # so the wider one's corner does not stand out past its side, and keeps its area away from it, where it turns
+    # back to its own section, 4 across the plane, 5 in it)
+    assert wides[1] == pytest.approx(wides[0], rel=1e-3)
+    far = meshes[1][0].reshape(-1, 4, 3)[-1]
+    assert sorted([np.linalg.norm(far[1] - far[0]), np.linalg.norm(far[2] - far[1])]) == pytest.approx([4.0, 5.0], abs=0.05)
+    ups = np.array(ups)
+    assert np.abs(ups @ ups[0]).min() > math.cos(math.radians(1.0))          # ... their faces in one plane,
+    assert abs(ups[0] @ [0, 0, 1.0]) > math.cos(math.radians(8.0))          # nearly the xy plane
+    plane = ups[0]
+    # the bar leaving at 8 degrees runs into the plane near the joint and keeps its own line beyond
+    rings = meshes[2][0].reshape(-1, 4, 3).mean(axis=1)
+    near = rings[np.linalg.norm(rings - middle, axis=1) < 3.0]
+    assert np.abs((near - middle) @ plane).max() < 0.1
+    assert rings[-1] == pytest.approx(b[2], abs=1e-6)
+    # the round join: the outside of the joint (between the bars along -x and +x, round by -y) is filled half a
+    # bar's width out, as thick as the joint
+    join = meshes[3][0]
+    assert -3.3 < join[:, 1].min() - middle[1] < -2.0     # (the two bars there: 6 and 4.4 wide)
+    assert np.ptp((join - middle) @ plane) == pytest.approx(4.5, abs=0.05)
+    # a bar between two planar joints of different planes turns from the one's to the other's, smoothly, its
+    # rings close enough that the turn between two is small: the xy plane at the origin, at (20, 0, 0) that plane
+    # turned 30 degrees about x
+    tilt = np.array([0.0, math.cos(math.radians(30.0)), math.sin(math.radians(30.0))])
+    a = np.array([[-20.0, -10, 0], [-20.0, 10, 0], [0.0, 0, 0], [30.0, 0, 0] + 10 * tilt, [30.0, 0, 0] - 10 * tilt])
+    b = np.array([[0.0, 0, 0], [0.0, 0, 0], [20.0, 0, 0], [20.0, 0, 0], [20.0, 0, 0]])
+    meshes = B.square_tubes(a, b, np.tile([0.0, 0, 1], (5, 1)), np.full(5, 4.0), np.full(5, 4.0), np.full(5, 3.0),
+                            np.arange(5), [[(0, 1), (1, 1), (2, 0)], [(2, 1), (3, 1), (4, 1)]])
+    rings = meshes[2][0].reshape(-1, 4, 3)
+    ups = rings[:, 1] - rings[:, 0]           # (the direction of its thickness)
+    ups = ups / np.linalg.norm(ups, axis=1, keepdims=True)
+    assert abs(ups[0] @ [0, 0, 1.0]) == pytest.approx(1.0, abs=1e-6)                 # the first joint's plane ...
+    assert abs(ups[-1] @ np.cross([1.0, 0, 0], tilt)) == pytest.approx(1.0, abs=1e-6)  # ... to the second's
+    steps = np.degrees(np.arccos(np.clip(np.abs((ups[1:] * ups[:-1]).sum(axis=1)), 0, 1)))
+    assert steps.max() <= B.TUBE_TWIST_RING + 0.05
+    # between planes a quarter turn apart it needs no turn: it meets the second joint on its edge, as wide there as
+    # that joint is thick
+    a[3], a[4] = [30.0, 0, 10], [30.0, 0, -10]
+    meshes = B.square_tubes(a, b, np.tile([0.0, 0, 1], (5, 1)), np.full(5, 4.0), np.full(5, 4.0), np.full(5, 3.0),
+                            np.arange(5), [[(0, 1), (1, 1), (2, 0)], [(2, 1), (3, 1), (4, 1)]])
+    rings = meshes[2][0].reshape(-1, 4, 3)
+    ups = rings[:, 1] - rings[:, 0]
+    assert np.abs(ups[:, 2]).min() > 0.999 * np.linalg.norm(ups, axis=1).min()
+
+
+def test_a_joint_in_space_is_a_plate_with_a_strut_into_it():
+    # Four bars at the origin, 4 wide and 3 thick: three in the xy plane (along -x, along +x turned 20 degrees, along
+    # +y) and one rising 55 degrees out of it. No convex node: the three are the joint's plate, the fourth a strut
+    # whose end lies in the plate's middle plane; the two 20 degrees from straight run on through it as one bar
+    up = math.radians(55.0)
+    a = np.array([[-30.0, 0, 0], [30 * math.cos(math.radians(20.0)), -30 * math.sin(math.radians(20.0)), 0],
+                  [0.0, 30, 0], [0.0, -30 * math.cos(up), 30 * math.sin(up)]])
+    b = np.zeros((4, 3))
+    normal = np.array([[0.0, 0, 1], [0.0, 0, 1], [0.0, 0, 1], [1.0, 0, 0]])
+    meshes = B.square_tubes(a, b, normal, np.full(4, 4.0), np.full(4, 4.0), np.full(4, 3.0), np.arange(4),
+                            [[(0, 1), (1, 1), (2, 1), (3, 1)]])
+    assert len(meshes) == 4                       # (the tubes alone: no node, and no side left open)
+    for vertices, triangles in meshes:
+        assert _closed(vertices, triangles) and _volume(vertices, triangles) > 0
+    rings = [vertices.reshape(-1, 4, 3) for vertices, _ in meshes]
+    for k in range(3):        # the plate's bars flush: 3 thick across the xy plane at the joint
+        assert rings[k][-1][:, 2].min() == pytest.approx(-1.5, abs=1e-6)
+        assert rings[k][-1][:, 2].max() == pytest.approx(1.5, abs=1e-6)
+    ways = [unit[-1] - unit[-2] for unit in (r.mean(axis=1) for r in rings[:2])]
+    ways = [w / np.linalg.norm(w) for w in ways]
+    assert float(ways[0] @ ways[1]) < -math.cos(math.radians(4.0))     # (one line through the joint)
+    assert np.allclose(rings[3][-1][:, 2], 0.0, atol=1e-6)     # the strut's end in the plate's middle plane
+    assert np.abs(rings[3][-1][:, :2]).max() < 4.0             # ... within the plate round the joint
+
+
+def test_a_strut_stands_square_to_its_plate_and_narrows_to_the_joint():
+    # An L corner of two bars 4 wide and 3 thick in the xy plane, and an arm from an eye rising 50 degrees out of it
+    # over the corner's outside, 10 wide and 5 thick, turned 30 degrees about its line, its far end free (a boss):
+    # at the joint the arm stands square to the plate and is no larger than the plate's widest bar, both ways (it
+    # stood out of the corner as a box at an angle), keeping at least the two bars' sections together (24 mm2); at its
+    # far end it is its own size again, still square to the plate (turning back, it made a fold). The corner lies
+    # 2 mm inside the design space's face z = -2, so the plate is the L's plane (by size alone, the arm's)
+    rise = math.radians(50.0)
+    out = np.array([math.cos(rise) / math.sqrt(2), math.cos(rise) / math.sqrt(2), math.sin(rise)])
+    a = np.array([[-30.0, 0, 0], [0.0, -30, 0], 30.0 * out])
+    b = np.zeros((3, 3))
+    square = np.cross(out, [0.0, 0, 1])
+    square /= np.linalg.norm(square)
+    turned = math.cos(math.radians(30.0)) * square + math.sin(math.radians(30.0)) * np.cross(out, square)
+    normal = np.array([[0.0, 0, 1], [0.0, 0, 1], turned])
+    meshes = B.square_tubes(a, b, normal, np.array([4.0, 4.0, 10.0]), np.array([4.0, 4.0, 10.0]),
+                            np.array([3.0, 3.0, 5.0]), np.arange(3), [[(0, 1), (1, 1), (2, 1)]],
+                            space=_box_space([-40.0, -40, -2], [40.0, 40, 40]))
+    for vertices, triangles in meshes:
+        assert _closed(vertices, triangles) and _volume(vertices, triangles) > 0
+    rings = meshes[2][0].reshape(-1, 4, 3)
+
+    def section(ring):
+        # (the ring's corners in the plane across the arm's line, and the directions of its sides there)
+        flat = ring - (ring @ out)[:, None] * out
+        sides = np.diff(np.vstack([flat, flat[:1]]), axis=0)
+        return flat, sides / np.linalg.norm(sides, axis=1, keepdims=True)
+    flat, sides = section(rings[-1])
+    across = np.cross(out, square)
+    assert np.abs(sides @ square).max() == pytest.approx(1.0, abs=1e-3)     # two sides along the plate, square to it
+    sizes = np.ptp(flat @ square), np.ptp(flat @ across)
+    assert sizes[0] * sizes[1] == pytest.approx(24.0, rel=1e-3)
+    # (its 5 mm side, along the plate, fits as it is; the 10 mm one narrows to 4.8, its footprint 6.3 long)
+    assert sizes == pytest.approx((5.0, 4.8), abs=1e-3)
+    flat, sides = section(rings[0])
+    assert sorted([np.ptp(flat @ (sides[0])), np.ptp(flat @ sides[1])]) == pytest.approx([5.0, 10.0], abs=1e-6)
+    assert np.abs(sides @ square).max() == pytest.approx(1.0, abs=1e-3)
+
+
 def test_square_tubes_take_the_edges_chamfer_or_round():
     # Edges on PicoGK's bars: their own edges broken as the lofted bars' are (only the design space's cut had them)
     a, b, normal, width, width_b, thick, member = _corner()
@@ -631,6 +769,67 @@ def test_square_tubes_take_the_edges_chamfer_or_round():
     # never more than 0.45 of the smaller side: a 3 mm thick bar keeps a flat face
     corners = B._section(np.array([4.0]), np.array([3.0]), 5.0, "chamfer")[0]
     assert np.abs(corners[:, 1]).max() == pytest.approx(1.5) and np.ptp(corners[corners[:, 1] > 1.49, 0]) > 0.2
+
+
+def _box_space(lo, hi, held_from=np.inf, plane=None):
+    """`square_tubes`' space in a box lo..hi (and below `plane`, (unit normal, offset), if given): the signed
+    distance, its gradient, and True from x = held_from on (a boss)."""
+    lo, hi = np.asarray(lo, dtype=np.float64), np.asarray(hi, dtype=np.float64)
+    middle, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
+
+    def space(points):
+        p = np.asarray(points, dtype=np.float64)
+        q = np.abs(p - middle) - half
+        out = np.maximum(q, 0.0)
+        d = np.linalg.norm(out, axis=1) + np.minimum(q.max(axis=1), 0.0)
+        g = np.where((q.max(axis=1) > 0)[:, None], out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12),
+                     np.eye(3)[q.argmax(axis=1)]) * np.sign(p - middle)
+        if plane is not None:
+            beyond = p @ plane[0] - plane[1]
+            d, g = np.maximum(d, beyond), np.where((beyond > d)[:, None], plane[0], g)
+        return d, g, p[:, 0] >= held_from
+    return space
+
+
+def test_square_tubes_are_fitted_into_the_design_space():
+    # A bar 6 wide (y) and 4 thick (z) along the edge of a box, its line 1 mm from the face y = 0: half of it stood
+    # outside, and the crop cut it. Fitted, it moves in to TUBE_CLEAR inside the face and keeps its section
+    one = lambda *v: np.array([v], dtype=np.float64)
+    bar = lambda y, z, wide, tall: (one(4.0, y, z), one(38.0, y, z), one(0.0, 0, 1), np.array([wide]), np.array([wide]),
+                                    np.array([tall]), np.array([0]))
+    vertices, _ = B.square_tubes(*bar(1.0, 5.0, 6.0, 4.0), [], space=_box_space((0, 0, 0), (40, 20, 10)))[0]
+    assert vertices[:, 1].min() == pytest.approx(B.TUBE_CLEAR, abs=1e-4)
+    assert np.ptp(vertices[:, 1]) * np.ptp(vertices[:, 2]) == pytest.approx(24.0, rel=0.01)     # (as much area ...
+    assert np.ptp(vertices[:, 1]) == pytest.approx(6.0, abs=0.2)          # ... and moved rather than reshaped)
+    assert vertices[:, 2].min() == pytest.approx(3.0, abs=0.1)       # (it moves only as far as it has to)
+    # in a slab 3 mm thick it is made thinner, as little as it can, and wider, most of its area kept: it lies inside
+    vertices, _ = B.square_tubes(*bar(10.0, 1.2, 6.0, 4.0), [], space=_box_space((0, 0, 0), (40, 20, 3)))[0]
+    assert vertices[:, 2].min() == pytest.approx(B.TUBE_CLEAR, abs=1e-4)
+    assert vertices[:, 2].max() == pytest.approx(3.0 - B.TUBE_CLEAR, abs=1e-4)
+    assert np.ptp(vertices[:, 1]) > 6.5 and np.ptp(vertices[:, 1]) * np.ptp(vertices[:, 2]) > 0.85 * 24.0
+    # a slanted face crossed by a corner alone (straight up and across from the middle there was room): in
+    tilt = np.array([0.0, 0.5, math.sqrt(3) / 2])
+    vertices, _ = B.square_tubes(*bar(0.0, 0.0, 6.0, 4.0), [], space=_box_space((0, -20, -20), (40, 20, 20),
+                                                                                 plane=(tilt, 3.0)))[0]
+    assert (vertices @ tilt).max() == pytest.approx(3.0 - B.TUBE_CLEAR, abs=0.02)
+    rings = vertices.reshape(-1, 4, 3)          # (it may turn to lie along the face, as wide and thick as it was)
+    assert np.allclose(np.linalg.norm(rings[:, 0] - rings[:, 3], axis=1), 6.0, atol=0.2)
+    assert np.allclose(np.linalg.norm(rings[:, 0] - rings[:, 1], axis=1), 4.0, atol=0.2)
+    # an end in a boss stays where it was; the bar pivots about it and is inside away from it
+    vertices, _ = B.square_tubes(*bar(1.0, 5.0, 6.0, 4.0), [], space=_box_space((0, 0, 0), (40, 20, 10), held_from=34.0))[0]
+    rings = vertices.reshape(-1, 4, 3)
+    assert np.linalg.norm(rings[-1].mean(axis=0) - [38.0, 1.0, 5.0]) < 0.5
+    assert np.linalg.norm(rings[-1][0] - rings[-1][3]) == pytest.approx(6.0, abs=0.2)
+    away = rings[rings.mean(axis=1)[:, 0] < 34.0 - (B.TUBE_HELD + B.TUBE_KNOT) * 6.0]
+    assert away[:, :, 1].min() >= B.TUBE_CLEAR - 0.02
+    # a smooth move: its rings' middles (4 corners each) bend no more sharply than its knots let them
+    middles = vertices.reshape(-1, 4, 3).mean(axis=1)
+    assert len(middles) > 10 and np.abs(np.diff(middles[:, 1], 2)).max() < 0.3
+    # with room enough, nothing changes
+    plain = B.square_tubes(*bar(10.0, 5.0, 6.0, 4.0), [])[0][0]
+    roomy = B.square_tubes(*bar(10.0, 5.0, 6.0, 4.0), [], space=_box_space((0, 0, 0), (40, 20, 10)))[0][0]
+    assert np.allclose(roomy.min(axis=0), plain.min(axis=0)) and np.allclose(roomy.max(axis=0), plain.max(axis=0))
+
 
 def test_picogk_rounds_the_inside_corners_of_the_bars():
     from engine import picogk
@@ -664,14 +863,15 @@ def test_joints_picogk_draw_the_bars_as_one_rounded_mesh(monkeypatch):
     from engine.graph import nodes_fea as NF
     if not picogk.available():
         pytest.skip("PicoGK's runtime is not installed (tools/get_picogk.py)")
-    tips = np.array([[14.0, 0, 0], [-7.0, 12.0, 0], [-7.0, -12.0, 0]])
-    line = np.concatenate([np.linspace(0.0, 1.0, 200)[:, None] * tip for tip in tips])
-    axis = np.arange(-20.0, 20.25, 0.5)
+    # (struts 21 mm long: 14 mm ones, 1.5 x their diameter clear between the balls and the joint, are stubs, BAR_STUB)
+    tips = np.array([[21.0, 0, 0], [-10.5, 18.0, 0], [-10.5, -18.0, 0]])
+    line = np.concatenate([np.linspace(0.0, 1.0, 300)[:, None] * tip for tip in tips])
+    axis = np.arange(-27.0, 27.25, 0.5)
     points = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1).reshape(-1, 3)
     values = (cKDTree(line).query(points)[0] - 2.5).reshape((len(axis),) * 3).astype(np.float32)
-    made = SimpleNamespace(values=values, start=np.full(3, -20.0), voxel=0.5)
+    made = SimpleNamespace(values=values, start=np.full(3, -27.0), voxel=0.5)
     ends = F.union(F.union(*(F.ball(tuple(t), 4.0) for t in tips[:2])), F.ball(tuple(tips[2]), 4.0))
-    space = F.box((0.0, 0.0, 0.0), (40.0, 40.0, 40.0))
+    space = F.box((0.0, 0.0, 0.0), (54.0, 54.0, 54.0))
     draw = lambda: NF._bars(made, space, None, ends, 0.0, 2.0, 0.0, 1.5, 0.0, "round", joints="PicoGK")
     field, about = draw()
     assert field is not None and about.bars == 3 and hasattr(field, "mesh")
@@ -781,3 +981,19 @@ def test_a_bar_laid_in_its_plane_keeps_its_end_in_the_boss(monkeypatch):
     monkeypatch.setattr(NF, "BAR_ENDS_STAY", False)
     was, now = far_end()
     assert np.linalg.norm(now - was) > 1.0                 # (laid whole, the end moved towards the plane)
+
+
+def test_a_held_joint_outside_its_body_settles_into_its_middle():
+    # the trace puts a held joint on the last free sample before the boss, a sample or two outside a thin wall's
+    # sparse samples: the distance inside was a flat 0 there and the joint stayed outside (at detail fine a leg's
+    # eye: the bar was laid in its plane as an end in no boss, its square end 9 mm beside the ring)
+    from engine.graph import nodes_fea as NF
+    held = np.zeros((20, 20, 24), dtype=bool)
+    held[:, :, 10:14] = True                               # a plate 4 samples thick, z 10..13
+    settle = NF._settler(held, (0.0, 0.0, 0.0), 1.0)
+    outside, inside = np.array([[9.3, 8.7, 7.0]]), np.array([[9.3, 8.7, 10.4]])
+    for start in (outside, inside):
+        now = settle(start, np.array([10.0]))[0]
+        assert abs(now[2] - 11.5) <= 0.5                   # in the plate's middle ...
+        assert np.allclose(now[:2], start[0, :2], atol=1e-6)    # ... straight in
+    assert settle(outside, np.array([1.0]))[0][2] == pytest.approx(8.0)   # no farther than its reach
