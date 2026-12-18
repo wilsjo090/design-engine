@@ -470,6 +470,31 @@ def test_gpu_solver_kernels_match_cupy_and_cpu(gpu, monkeypatch):
     assert abs(its - its_cpu) <= 2
 
 
+def test_gpu_solves_joints_as_the_cpu(gpu):
+    # supports whose faces turn (a ball joint, a link): extra unknowns of the conjugate gradients, the same on both
+    from engine.fea import solver as S
+    from engine.fea.element import stiffness
+    shape = (32, 8, 8)
+    rng = np.random.default_rng(6)
+    scale = rng.uniform(0.5, 1.0, shape)
+    fixed = np.zeros(S.node_shape(shape) + (3,), dtype=bool)
+    fixed[0] = fixed[-1] = True
+    force = np.zeros(S.node_shape(shape) + (3,))
+    force[8:24, :, -1, 2] = -1.0
+    tip = np.flatnonzero(np.indices(S.node_shape(shape))[0].reshape(-1) == shape[0])
+    points = np.stack(np.unravel_index(tip, S.node_shape(shape)), axis=-1) - [32, 4, 4]
+    turns = np.stack([np.cross(e, points) for e in np.eye(3)])      # the tip face turns every way: a ball joint
+    _, _, basis = np.linalg.svd(turns.reshape(3, -1), full_matrices=False)
+    joints = (tip, basis.reshape(3, len(tip), 3))
+    cpu, its_cpu, _ = S.Hierarchy(scale, stiffness(0.3), fixed, (3, 1, 1), joints=joints).solve(force, tol=1e-8)
+    H = S.Hierarchy(gpu.asarray(scale, dtype=np.float32), stiffness(0.3), fixed, (3, 1, 1), gpu, np.float32,
+                    joints=joints)
+    on_gpu, its, _ = H.solve(force, tol=1e-8)
+    on_gpu = backend.to_host(on_gpu)
+    assert np.abs(cpu - on_gpu).max() <= 1e-6 * np.abs(cpu).max()
+    assert np.abs(cpu[-1]).max() > 0.01 * np.abs(cpu).max() and abs(its - its_cpu) <= 3   # (the tip face moved)
+
+
 @pytest.mark.parametrize("shape, coarsenings", [((32, 32, 2), (3, 3, 0)), ((64, 3, 3), (4, 0, 0)), ((3, 24, 16), (0, 3, 3))])
 def test_gpu_solver_kernels_on_grids_not_halved_along_every_axis(gpu, monkeypatch, shape, coarsenings):
     # a sheet or a bar: the level under the fine one has 4 or 2 children per element, not 8. The kernels took 8

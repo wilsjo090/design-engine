@@ -4446,3 +4446,334 @@ supports' (the wall bracket's lesson).
 - Tests: tests/test_strength.py (MMA's known optima and resume, the gradient against central differences, the limit held,
   a limit no shape holds, exact resume with and without Max thickness, the coarse start's handover, the key, the node),
   tests/test_gpu.py `test_gpu_strength_mode_matches_cpu`. The card: `docs/organic_parts/strength_mode_card.jpg`.
+
+#### With mixed load cases, in the editor (2026-12-16, later)
+
+Three parts in the test editor at medium, PETG, Safety factor 2 (22.5 MPa), each with mixed cases
+(`docs/organic_parts/strength_mixed_cases.png`):
+
+- **Clevis** (the rounded one): six cases on the pin hole (1000 N up, 1000 N at 45 degrees, 300 N along the pin, 4 N·m
+  about Z, 250 N with an Offset 40 mm along the pin, 600 N up with 200 N along the pin) and 0.05 MPa on the top face in
+  every case. 119 iterations, 134 s (172 s with the finished part's analysis): 18.0% kept, safety factor 2.44, worst
+  case the 45 degree pull. Stiffness mode at Keep 18%: 2.09 (stopped at 125 iterations, still changing) and 10% less
+  deflection (0.651 against 0.721 mm), in line with the prototype (the clevis 11-20% lighter at an equal safety
+  factor). The shapes look nearly alike, the strength one's legs more evenly stressed. The pressure on the whole top
+  face keeps a 4 mm plate over it (its skin), blue in every case.
+- **Bolted wall bracket**: all four bolts held, six cases on the pin hole (200 N down, 150 N out from the wall, 60 N
+  along the pin, 2 N·m about the arm, 150 N down with an Offset 20 mm along the pin, 200 N down with 60 N along). 123
+  iterations, 114 s: 14.6% kept, safety factor 3.73, worst case the offset load.
+- **Extruded hanger** (`recipes/topo_hanger_extruded.json` in strength mode): its nine bearing cases, Extrude along y.
+  167 iterations, 6.7 minutes: 34.6% kept, safety factor over 10.
+
+The cases themselves gave no trouble: every one counted, the load in no case in all of them, the torque and the
+offsets as in Static Analysis. What fails is the promise: 2 was asked and 2.44, 3.73 and over 10 came out. The hanger's
+highest stresses were in free elements 6-7 mm from the outer screws (none in Keep or the skin), fully solid in the
+design (`xb` 1) but 6-66% in the eroded design whose stress is limited: the optimizer limits the stress of a far
+thinner frame than the one that is built, smoothed and filleted. How far off that is differs per part (x 1.22, 1.87,
+over 5) and cannot be told before the check, so the Safety factor typed is no promise; what would keep it is to
+optimize again with the limit corrected by the check until they agree. The card's hint asked the hanger for a Safety
+factor of 0.35, which the input refuses (1 to 100): it now says 1, the lowest, when its guess is under 1.
+
+Found on the way, in stiffness mode: dead ends were found every 5 iterations with a KD-tree of points sampled on every
+support's and load's faces, built again each time, each load's faces sampled again. The clevis's seven loads share one
+pin hole, whose long thin triangles `stretch=False` covers densely: 16M points (2.5M distinct), 5 s a time.
+`topology._face_points` samples each set of faces once (also for the skin, the gap and the tips: the same points, the
+near-face answers identical), and the optimizer and the finished part's dead-end passes build the tree once
+(`faces_tree`): the clevis at Keep 19% in 57 s instead of about 116 s, a pruning iteration 0.8 s instead of 4.2. The log
+said "4.2 s per iteration" throughout: it gave the time of the iteration it was written at, every 10th, which with
+pruning every 5 is always a pruning one. It now gives the mean since its last line.
+
+#### The clevis's knee, and an upright with nine combined cases (2026-12-16, night)
+
+**The clevis's knee** (`docs/organic_parts/strength_clevis_knee.png`). The user asked why the clevis goes so close to
+the sharp inside edge where its highest stress is. In every case the check's peak is at the design space's own inside
+corner (x 22 and 98, z 10: its 3 mm CAD fillet, the hot spot's radius measured 2.9 mm), where the legs turn from the
+slope onto the flange round the bolts; a leg cannot go round it, only past it. The optimizer sees it: its own highest
+stress is there too, at the limit, so the knee is what sizes the legs. But it sees it blunted: read at the same element
+centres, the finished part's stress at the corners is 34% over the rest of the legs' (14.5 against 10.8 MPa, 18.4 on
+the surface), the optimizer's 9% (22.6 against 20.6). On 1 mm elements a 3 mm fillet's concentration is mostly lost,
+so it loads the whole leg nearly to the limit instead of thickening the knee (or passing lower in the flange) and
+thinning the rest.
+
+**An upright** (`docs/organic_parts/strength_upright_setup.png`, `strength_upright_results.png`), since the first
+cases were mostly one load each: a block 130 x 50 x 220 mm with a steering arm, aluminium 6061-T6, Safety factor 1.5
+(184 MPa), held at its two ball joints and the tie rod (Fixed Faces), Min thickness 6, Skin 3, Fillet 3, medium (1.8 mm
+elements, 215k design elements). Nine cases of one to five loads each: bump 3g, cornering (outer and inner wheel: the
+lateral force both ways), braking, braking in a corner, pothole, reverse braking, kerb strike, steering at standstill
+(300 N·m about z). The wheel's loads act at the contact patch, 250 mm under and 55 mm out from the hub bore (Offset),
+the brake torque through the two caliper bolts, the pad's push back through the bearing, so every case's loads add up
+to the tyre's force.
+
+- Strength mode: 106 iterations, 145 s (1.0-1.5 s an iteration with nine cases), 15.9% kept, 576 g, and the finished
+  part's safety factor is **0.80**: 345 MPa in the kerb strike, where the optimizer read 178. Stiffness mode at Keep
+  15.9%: 79 s, 577 g, 1.04 (265 MPa, the same kind of place).
+- The place: where a plate lying along the design space's flat side face meets the 6 mm skin ring round the hub bore,
+  an inside bend of 5.6-6 mm radius in that face's plane, under the kerb strike's bending (the check's 0.4-0.5 mm
+  "radius" there is the sharp edge the face cuts, Edges 0). Those plates are about 3 elements thick and read at their
+  centres: the surface's bending stress is far over what the elements say.
+- So the optimizer's stress is off both ways, by a factor no one can tell before the check: the eroded design reads
+  high (the clevis, bracket and hanger came out 1.22, 1.87 and over 5 times safer than asked) and elements too coarse
+  for a member's bending or a bend's concentration read low (the upright 0.53 of it, unsafe). What would make Safety
+  factor hold is to correct the optimizer by the finished part's check: per region, the check's stress over the
+  optimizer's, and optimize again.
+- The tie rod's boss came out loose in both modes: with the ball joints clamped (there is no pinned support) the tie
+  rod carries nothing, the skin round a support is kept even when nothing joins it, and nothing says so. (Since
+  2026-12-17 supports can turn, and a boss standing apart is told: "Supports that turn" below.)
+- Every load with an Offset writes its own note: 15 lines of the log here.
+
+### Supports that turn: ball joints, hinges, links (2026-12-17)
+
+The user saw the upright's tie-rod eye floating beside the part (`docs/organic_parts/upright_joints.png`, top row).
+Fixed Faces held every node of its faces still, so the two ball joints' seats were clamped: each holds the upright
+against turning, the two together hold every rigid motion, and the tie rod, which in the car is what keeps the wheel
+from steering, carried nothing. The optimizer left its skin ring (always kept) with nothing joining it, and nothing
+said so.
+
+- Fixed Faces' Hold: fixed (as before), ball joint, hinge, link. A joint's faces move as one rigid piece with some
+  motions free: a ball joint's three turns about its centre, a hinge's turn about its hole's axis, a link's three turns
+  and two moves across its line (its centre held along the line only: a tie rod, a strut pinned at both ends). The
+  centre is where the faces' normal lines come closest (least squares, pulled by 1e-3 of the area to the faces' middle
+  where they leave it open): a ball socket's centre within 0.1 mm, half a hole's wall on its axis within 0.006 mm (pulled
+  by 1e-2 it was 0.06 mm off). The upright's came out at the ball joints' holes' middles and the tie rod's eye.
+- In the solver the joints' nodes stay fixed DOFs, so the multigrid is unchanged, and each free motion is an extra
+  unknown of the conjugate gradients: [u; theta], one product of K with u + G theta a step. With a block-diagonal
+  preconditioner, the multigrid for u and G^T K G for theta, the upright (its whole design space, medium, GPU) took 48-55
+  iterations a case at 1e-3 and 65-72 at 1e-6, against 13-15 and 22-24 clamped, and the strength optimization 3.5-7.4 s
+  an iteration instead of 1.2-1.5, slower as the design thinned: the turn about the kingpin, held only by the tie rod,
+  is soft and spread over the whole part, while G^T K G (the faces turned, the part held) is stiff and local. With each
+  motion's response of the part, W = K_uu^-1 K_u G, solved to 1e-2 (at most 40 iterations), and theta preconditioned by
+  the stiffness of the coupled motions G - W (the change of basis that makes the operator block-diagonal when W is
+  exact; symmetric positive definite for any W): 13-15 and 23-24 iterations, the clamped counts, for 0.4 s more setup
+  (11 rough solves). Topology starts each iteration's W from the last one's: 1.4-2.1 s an iteration on the upright.
+- Checked on the 100 x 10 x 10 bar under a uniform load, clamped at one end: propped by a link along z at the other, the
+  prop carries 0.370 of the load (3/8 = 0.375), no moment and nothing along the bar; by a ball joint the same 0.370 and
+  1.8 N along it; clamped there 0.495 and q L^2 / 12 within 0.4%. 8-11 iterations to 1e-8 instead of 3.
+- Supports that leave a rigid motion free are refused before anything is solved (`_check_held`: of the six rigid
+  motions, what each support holds back, a fixed node all of it, a joint what its free motions cannot follow), with the
+  axis and a point on it: two ball joints alone on the bar, "free to turn about an axis along (-1.00, 0.00, 0.00) through
+  (50, 5, 5) mm".
+- The upright again with ball joints top and bottom and a link along the tie rod (+Y), strength mode, Safety factor
+  1.5: 114 iterations, 18.3% kept, 666 g (clamped: 15.9%, 576 g), safety factor **1.08** (clamped 0.80). The tie-rod
+  eye is joined by two arms, and steering at standstill now loads the steering arm's root (121 MPa at its sharp inside
+  corner, x -60). The worst is the pothole, 256 MPa at the edge of the hub's skin ring on the wheel-side face (a sharp
+  edge the crop makes, 0.4 mm "radius"). More material, since the ball joints no longer hold the turns for free, and
+  still under the 1.5 asked: the optimizer's reading stays off ("The clevis's knee, and an upright" above).
+- Stiffness mode at Keep 18.3% with the same joints: 121 iterations, 103 s (0.5-0.8 s an iteration), 663 g, safety
+  factor 1.18 (the kerb strike, 234 MPa at the rim of the hub's skin ring on the wheel-side face; steering at
+  standstill 107 MPa at the steering arm's root), again a little safer than strength mode at the same mass, and its
+  tie-rod eye joined by an arm too.
+- A support whose boss stands apart from the part now gets a warning on the card (`topology._loose_supports`: a piece
+  with a support's faces on it and no load's, metadata `loose`), saying why and pointing to Hold.
+- Frame Optimization's layout already treats supports as pinned nodes (a truss), and its beam check clamps them; only
+  its body check holds them as set, which the log says.
+
+### Members lying along a face (2026-12-17, later)
+
+The user circled short flat patches on the upright's struts by the steering arm (`docs/organic_parts/lying_along.png`):
+"where it kisses the edge", they do little and spoil the look; the clevis's legs had the same where they come down
+to the bolt flange. The struts lie along the design space's faces (the steering arm's edges, the clevis's knee),
+since material is stiffest farthest out, and touch them with their side. The members' field is extended past the
+design space (every element outside takes the density of the nearest one inside, so plates on a face, Walls' strips
+and members running into a face keep flat faces where the crop cuts them); for a strut touching a face with its side
+that carried its contact strip straight out as a short prism, and the crop cut it off flush: a D-shaped flat on the
+strut's crest with a sharp rim, 9 mm wide and 3.5 mm into a 6-7 mm strut on the upright.
+
+- Edges (round 2 mm) only rounds the rim; the flat stays (safety factor 1.03 against 1.08). Without the extension at
+  all the flats shrink to slivers and the upright's safety factor rose to 1.25 (its worst stresses had sat on the
+  crop's sharp edges), but plates on faces lose their flat faces too.
+- `topology._lying_along`, in the smoothing before the extension: the contact patches (solid elements in the design
+  space with a face neighbour outside, joined, also round the design space's edges: a strut lying on an edge touches
+  both faces, and split by face the part on one of them stayed a flat), and per patch the solid elements within 2.5
+  member half-thicknesses of its middle as points: their spreads tell a member lying along the face (its axis within
+  |cos| 0.5 of square to the face's normal, long: second spread under 0.40 of the first, round: third over 0.30 of the
+  second; 0.35 and 0.45 at first, see "With new load cases" below) from a plate on it (thin along the normal), a
+  joint, or a member running into it; and on its main face (the contact's elements whose face normal is within 25
+  degrees of the commonest one) it must touch for less than 1.4 of its thicknesses along itself (a kiss: 0.3-1.0 on
+  the clevis's legs, the upright's arm and the wall bracket; flush strips by the clevis's top boss 1.9, a slab flush
+  along a face 2.9, which keep their flat strips; a rule on the contact's width instead lost the clevis's legs, cut
+  almost to their middle, so as wide as the leg).
+  Those patches (and the boundary elements beside them) are emptied, fading out over an element round them, by the CAD
+  body's own depth (fully within half an element of the face, nothing from 1.5 in): whole boundary elements emptied
+  left the element staircase of the clevis's curved knee as terraces, and faded into the elements under the strip as
+  well the upright's arm bent 7% more and its steering stress rose 121 -> 134 MPa. Not with Avoid (Walls) or Extrude
+  along, whose members are meant to be flat there. Metadata `along`.
+- Upright: its 2 arm struts, safety factor 1.077 -> 1.083, 666 -> 664 g, deflection 0.341 -> 0.357 mm (+4.7%, the
+  steering case: the arm), the steering case's peak 121 -> 112 MPa (off the arm root's sharp corner). Clevis: its 4
+  leg contacts, 2.444 -> 2.457, 55.4 -> 54.8 g, deflection 0.721 -> 0.753 mm (+4.4%). Wall bracket: one small contact,
+  unchanged. The flats are gone; a thin line is left where one clevis leg meets its knee's curved face, and the faint
+  shading lines along that knee were there before.
+- Stronger per weight without the sharp edges? Where a flat was the hot spot, yes (the arm root). The optimizer does
+  not see these edges: it works on elements, and they only appear when the result is smoothed and cropped. Without the
+  extension at all (every member's surface pulled back where it meets a face, plates' flat faces too) the upright's
+  check rose 1.08 -> 1.25 at the same mass: its worst stresses had sat on sharp edges the crop makes, the rim where
+  the hub's ring meets the wheel-side face. But not in general: the clevis 2.46 -> 2.42, the wall bracket 3.73 ->
+  3.74. So only the kisses are rounded off; the remaining sharp rims the check reads its peak on are for the
+  check-driven correction ("The clevis's knee, and an upright").
+- With new load cases (`docs/organic_parts/lying_along_new_cases.png`): the clevis in strength mode with five cases
+  none of the earlier ones (push down, pull forwards, pull 30 degrees back, tip over sideways, pull off the pin's
+  end), the upright with its joints and six others (rebound, accelerate, corner the other way, brake with the wheel
+  light, a diagonal pothole, steer the other way), the bolted wall bracket in stiffness mode with five; then, not
+  used for setting the limits, the clevis (four cases) and the upright (four) in stiffness mode. The clevis's four
+  legs kissed its slanted faces by the knee every time, but the first limits caught only two of them with the new
+  cases and none with the unseen ones: a leg bending round the knee touches the slanted face and, joined round the
+  knee's fillet, the base's top as well, and joined the contacts read 1.3-1.8 thicknesses long, as long as the flush
+  strips by the clevis's top boss (1.9). On its own face a leg touches for 0.7-1.0 (every kiss of the eight results:
+  0.3-1.0), so the length is measured there: the contact's elements whose face normal (the CAD body's depth
+  gradient; without one the outside directions smoothed over 1.5 elements) lies within 25 degrees of the commonest
+  (from 35 degrees the knee's fillet joined the two faces again). A leg by its bolt boss also read less long and
+  round (0.36 / 0.40, the boss among the elements looked at; leaving the fixed bodies' elements out made the rest
+  worse; ALONG_REACH 1.75-3.5 was no better than 2.5). Limits from the 68 contacts of the eight results, 22 of them
+  kisses: |cos| under 0.5 (kisses up to 0.32, members running into a face from 0.58), long under 0.40 (up to 0.38;
+  the rest from 0.42), round over 0.30 (kisses from 0.35; nothing else rests on it), touch under 1.4 (up to 0.99,
+  flush strips from 1.91); the first limits got 7 of them wrong. Raising the limits on the joined length (to 1.75)
+  only moved the miss: the unseen cases' legs touched for 1.73-1.77. Results, relief off -> on: clevis new cases
+  safety factor 2.160 -> 2.139, 44.7 -> 44.1 g, deflection +2.2%; unseen cases 2.317 -> 2.376, 46.2 -> 45.5 g,
+  +4.6%; upright new cases one small kiss by a caliper bolt, 0.863 -> 0.865; unseen cases six (the arm's struts,
+  tabs beside both caliper eyes, one under the upper ball joint's hole, hidden in it), 1.330 -> 1.331, 602.0 ->
+  601.2 g, +1.4%; the wall bracket's new cases none (its contacts are plates round the pin eye and on top, kept
+  flat). The earlier three results are as before. The upright with new cases has flat sides at its steering arm's
+  root that are no kiss: one wide member fills the arm's whole 30 mm width, so both side faces cut it, and it steps
+  where the arm meets the block; rounded off, the member would be narrower than the arm allows.
+- Gap to faces instead (the user's question: make material near the surface dearer; `docs/organic_parts/
+  gap_to_faces.png`): the same eight runs with a gap of about 1.5 elements (clevis 1.5 mm, wall bracket 1, upright
+  2.5; 10-15% of each design space), the kiss rounding on in both. It is a hard gap, not a cost: those elements are
+  empty except round supports, loads and Keep, so no member touches a face there and nothing is cropped flat; the
+  flat-sided block at the upright's arm root became one round member. Results, without -> with the gap. Strength
+  mode, asked 2 (clevis, wall bracket) / 1.5 (upright): clevis 54.8 g at safety factor 2.46 -> 61.1 g at 3.60, and
+  with the new cases 44.1 g at 2.14 -> 56.8 g at 3.48: the gap made the optimizer overshoot (its element stress is
+  further from the shape's), so again with the safety factor the hint gives (2^2 / reading: 1.11, 1.15): 51.0 g at
+  2.54 (-7% mass) and 40.0 g at 2.56 (-9%), deflection +10% and x2.2 (strength mode spends stiffness); upright
+  664 g at 1.08 -> 679 g at 1.35, new cases 608 g at 0.87 -> 613 g at 1.08 (+25% for 1-2% mass, deflection -1% /
+  +4%); wall bracket 16.5 g at 3.73 -> 16.2 g at 3.96. Stiffness mode, same mass: wall bracket new cases safety
+  factor 6.22 -> 6.22, deflection -16%; clevis unseen 2.38 -> 2.88, +5%; upright unseen 1.33 -> 1.29, +9%. So
+  stronger per weight in seven of eight, as without the extension at all (its peaks sat on the crop's sharp rims),
+  for some stiffness. Round supports and loads members still reach the faces (a small flat ledge where a clevis leg
+  meets its bolt boss).
+- Gap to faces on harder parts (the user: "try this on more complicated parts"; `docs/organic_parts/
+  gap_harder_parts.png`, `gap_harder_closeups.png`). Three new design spaces, Aluminium 6061-T6, medium, four load
+  cases each, gap 1.5 elements: a suspension rocker (a 30 mm plate round a pivot held as a hinge, a shock eye split
+  into two tines held as a link, a pushrod eye loaded, a hole for an anti-roll bar through the middle; gap 1.7 mm), a
+  motor mount (a flange on a wall, four M10 holes held, a barrel R 50 with a bore all through and a cable channel
+  across it, the motor's four M6 holes loaded with offsets and a torque; 2.4 mm) and a fork crown (a 45 mm plate,
+  the steerer bore held, two 50 mm fork tubes loaded 450 mm above the axle; 2.4 mm); the gap kept 14-19% of each
+  design space empty. Without -> with the gap. Rocker: strength (asked 2) 205 g at safety factor 2.14 -> 206 g at
+  2.01, deflection +10%; stiffness 20% 1.75 -> 1.72, +14%: worse, as its peak is in the pushrod eye's middle and
+  its members are plates as thick as the design space, whose faces are where bending wants the material. Mount:
+  strength asked 2 gave 373 g at 1.44 -> 514 g at 2.88; asked again by the hint (2.8 / 1.4) 475 g at 1.83 -> 396 g
+  at 2.32 (17% lighter and 27% stronger, deflection +53%); stiffness 1.57 -> 2.50 (+60%), +23%: without the gap the
+  web lay on the flange's face and the barrel's and kept their sharp corner, a "sharp inside corner" with no settled
+  stress (192 MPa read on 0.11 mm elements). Crown: strength asked 2 gave 733 g at 0.98 -> 747 g at 1.10; asked 4.1
+  / 3.65, 1172 g at 2.74 -> 1135 g at 2.67 (the same per weight), +19%; stiffness 0.61 -> 0.69, +15%; both peak on
+  0.5-0.8 mm radii where members meet the tube clamps' skin rings, 4-5 elements off the loaded faces. So the gap pays
+  where the design space has sharp inside edges or rims the members would follow (the clevis's knee, the mount's
+  flange, the upright's arm root), is even where members meet loaded rings, and costs a little on a plate whose
+  members fill its thickness; it always costs stiffness (deflection +10-23% at the same mass or strength, +53% at the
+  mount's equal strength). It always rounds the shape: without it all three had flat faces cut by the design space
+  (a panel and a crease on the mount's flange, flat tops and elliptical cut ends on the crown and the rocker). Strength
+  mode came out under the asked safety factor on two of them (mount 1.44, crown 0.98, both on sub-element radii), and
+  over it once asked by the hint (crown 2.74 for 2). The kiss rounding found 0-6 contacts a run on these parts, among
+  them a few elements on top of the crown's clamp rings in every run, under the exact skin body (no dent).
+
+### Shape optimization of the peaks, a prototype (2026-12-17, night)
+
+The user asked whether stress-based topology optimization is used in industry (it is: SOLIDWORKS' topology study
+has a Stress / Factor of Safety constraint, Fusion's generative design minimizes mass for a safety factor, Ansys and
+OptiStruct constrain an aggregated element stress; every vendor says the stress checked afterwards differs, and
+Altair's advice is shape or size optimization of the peaks after it), then "Yes try it on our parts". A script in the
+session's scratchpad (`shapeopt.py`, not in the repo; `docs/organic_parts/shape_optimization.png`,
+`shape_mount_fillet.png`), after Mattheck's CAO: the node's body sampled once at half the check's element; per round
+the check (Static Analysis with the surface reading and the hot spots solved again, the element size fixed at the
+first round's), and the surface moved by the samples (b = b0 - D), cropped by the design space again, Keep and
+Avoid as they are. Out where the surface stress is over strength / Safety factor: 2 x h per unit over, at most h a
+round, kept at full height an element round each peak and then smoothed over 0.75 h (smoothed with the quiet
+surface round it, a peak's move was diluted to nothing); the check's own peak readings (each case's, the hot spots')
+put in where the samples, a third of an element in, read less (1.11 of the allowed where the check said 1.40). In,
+only while the part is 5% safer than asked, where the highest stress across the member (within the thinnest member's
+width) is under 0.7 of the allowed, at most 0.15 h a round, not by the bosses, never below the thinnest member. The
+first try moved in wherever the surface itself was quiet: the sides of members in bending are, and the rocker went
+from safety factor 2.17 to 1.36 in six rounds as peaks came up elsewhere. Results, the strength results of six
+parts (start -> after, 10 rounds of one analysis each, 15-65 s a round):
+
+- Upright (asked 1.5): 663.7 g at 1.09 -> 664.0 g at 1.50 in two rounds; deflection the same. The miss was one
+  peak by the hub's ring, and 0.3 g there fixed it (the gap: 679 g at 1.35).
+- Fork crown (asked 2): 733.3 g at 1.12 -> 737.5 g at 1.74 at best (deflection -10%), but the reading jumped
+  1.16-1.74 from round to round (1.57 after the last): its peaks sit where members meet the clamp rings 2-5 mm under
+  the top and bottom faces, on radii the check reads differently with every small change, and 15-45% of the push out
+  there is cut off by those faces. Asked 4.1 by the hint, strength mode took 1172 g for 2.74.
+- Motor mount (asked 2): 372.8 g at 1.43 -> 373.3 g at 1.45, nothing to be done: its peak is the design space's own
+  sharp inside edge (the flange's face meeting the barrel), every move out there is cropped, and so is the member
+  round it. With that edge filleted 6 mm in the CAD design space, strength mode hit the asked factor itself: 345.7 g
+  at 2.03 (7% lighter than the sharp design space at 1.43), and shape optimization had nothing left to do.
+- Clevis (asked 2): 54.8 g at 2.44 -> 50.2 g at 2.35 (-8%, deflection +26%), still trimming.
+- Wall bracket (asked 2): 16.5 g at 3.79 -> 14.6 g at 3.04 (-12%, +36%), still trimming (members near 3 mm).
+- Rocker (asked 2): 204.5 g at 2.17 -> 171.4 g at 2.10 (-16%, +34%), stopped at 5% over.
+
+So shape optimization does what strength mode's own stress cannot: a peak inside the design space on a radius under an
+element is fixed for grams (upright, much of the crown), where asking strength mode for more costs hundreds of grams;
+and where strength mode overshot, the quiet material goes (8-16% in ten rounds, the stiffness with it). It cannot fix
+a peak on the design space's own sharp inside edge: that needs the edge rounded in CAD (or members kept off it, the
+gap). Readings on tight corners jump by up to 15% between nearly equal shapes, so a round's safety factor is no
+better than that.
+
+### Shape optimization in the node (2026-12-18)
+
+The user asked for the prototype in Topology Optimization: input Shape optimization (off / strengthen / strengthen and
+lighten) and Rounds (8), `engine/fea/shape.py` and `nodes_fea._fitted`. It runs on Optimize, after the optimization,
+and is saved; a preview shows the best round saved, or says to press Optimize. What is not the prototype's:
+
+- The move is taken off the node's own body before the design space crops it (`_result` hands over the body before
+  the crop and a function that crops a moved one the same way), not off the body sampled h / 2 apart: where nothing
+  moved, the fillets, bosses, Keep, Avoid and Edges are the exact ones, and round 0 is the node's own body and its own
+  analysis (one analysis fewer). The sampled body had read differently: the fork crown 1.12 where the node's body
+  reads 0.98 (the spline of the samples rounds the crop's rims, where its peaks are), the upright 1.09 / 1.08, the mount
+  1.43 / 1.44.
+- The move is kept at float16 and used at that precision in the rounds, so the body a preview rebuilds from the saved
+  fit is the one analysed, bit for bit: after a restart (the result caches emptied) all six parts came back with the
+  same body key, and their analyses' displacements off the SSD. A saved fit is 0.2-7 MB (zipped: the move is 0 away
+  from the surface).
+- The next move is worked out after the last round too: raising Rounds goes on from it, no round is analysed twice.
+  A round whose move is nowhere over 0.01 h ends the fit (settled). Optimize is not finished while rounds are left.
+- A fit short of its target says why from its last round: the share of the surface over the limit that lies on the
+  design space's faces (over half: the crop holds the surface, round the corner in CAD), else more Rounds, else the
+  peak is where moving does not help (a support's faces, where the stress is not counted).
+
+Through the node, at medium with the checks on the GPU, 10 rounds at most (start -> best round):
+
+- Upright, strengthen (asked 1.5): 664.1 g at 1.08 -> 664.4 g at 1.50 in 2 rounds, then settled; deflection the same.
+- Fork crown, strengthen (asked 2): 733.2 g at 0.98 -> 737.8 g at 1.60 (deflection -10%), rising more steadily than in
+  the prototype (1.11, 1.18, 1.45, 1.43, 1.33, 1.48, 1.37, 1.57, 1.59, 1.60) but still short: 25-39% of what is over
+  the limit lies on its top and bottom faces.
+- Motor mount, strengthen (asked 2): 373.1 g at 1.44 -> 374.1 g at 1.50, short, and the warning says why: 100% of the
+  surface over the limit is on the design space's faces (its sharp flange-barrel edge).
+- Clevis, strengthen and lighten (asked 2): 54.8 g at 2.46 -> 50.3 g at 2.36 (-8%), deflection 0.753 -> 0.951 mm (+26%).
+- Wall bracket, the same: 16.5 g at 3.73 -> 14.6 g at 3.02 (-11%), deflection +36%.
+- Rocker, the same: 204.6 g at 2.14 -> 174.9 g at 2.10 (-15%), deflection +27%.
+
+The same as the prototype's within its round-to-round scatter. Optimize took 196-309 s for the result and 10 rounds
+(20-30 s a round), the preview after a restart 19-54 s (the result rebuilt and its analysis, then the best round's).
+Lighten takes off about a tenth of an element a round, and the three parts still have their safety factors over the 2
+asked after 10: more Rounds take more off, and every round costs stiffness. Picture:
+docs/organic_parts/shape_optimization_node.png (red out, blue in).
+
+### The motor mount with eight load cases (2026-12-18)
+
+The user: "add more loads to the motor mount to make it a bit more exciting". The mount with its flange-barrel edge
+filleted 6 mm (aluminium 6061-T6, medium, strength mode at Safety factor 2, Shape optimization strengthen), its four
+cases (all on the motor's four M6 holes: shock 8 g, gearbox torque, sideways 4 g, belt pull) and four more that load
+other places: Helical gear (200 N m and 1200 N thrust off the wall, 30 mm off the axis), Cable snag (the cable channel
+pulled up and out, 1200 N, bearing), Bore bearing (2500 N in the bore square to the belt, offset to the barrel's end)
+and Shock while stalled (the shock and 450 N m the other way). Pictures: `docs/organic_parts/mount_more_setup.png`,
+`mount_more_results.png`.
+
+- Four cases: an open web from the wall bolts to the motor bolts, 346.2 g at safety factor 2.05 (130 iterations).
+- Eight: a tube round the whole bore (the bearing's load face is the bore, 120 mm long, so its skin and the shaft's
+  bending keep a tube), a ring round the cable channel on top and arms from the tube to the wall bolts, 615.6 g, 20.8%
+  of the design space, deflection 0.253 mm (four: 0.263). It stopped at strength mode's 300 iterations, still losing
+  material (24.5% at 200, 21.2% at 300) and settled at 315 once Max iterations was raised; Shape optimization then took
+  it from 1.79 to 2.13 in 2 rounds for 0.1 g. 930 s for the 300 iterations on the GPU (four cases: about 150 s).
+- Shape optimization ran all its rounds on the four cases although the part was at 2.05 for 2 (346.2 g every round,
+  ten checks for nothing): the check's safety factor leaves out the elements touching a held node and two more round
+  them (`analysis._near_supports`), the fit only `SUPPORT_NEAR` 2 x h, and the ring between round the wall bolts read
+  over the limit. Now nothing grows while the check's safety factor reaches the target, `SUPPORT_NEAR` is 3, and
+  `shape.VERSION` 2 (saved fits are fitted again); the four cases settle at round 0, and the card says "nothing to
+  move at safety factor 2.05 (2 asked)".

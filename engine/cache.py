@@ -423,8 +423,9 @@ def load_topology(key):
     return _load_state(TOPOLOGY_FOLDER, key)
 
 
-def save_topology(key, **arrays):
-    _save_state(TOPOLOGY_FOLDER, key, arrays, TOPOLOGY_MAX_BYTES)
+def save_topology(key, compressed=False, **arrays):
+    """`compressed`: zipped (Shape optimization's moves: zero away from the surface, smooth near it)."""
+    _save_state(TOPOLOGY_FOLDER, key, arrays, TOPOLOGY_MAX_BYTES, compressed)
 
 
 def load_frame(key):
@@ -436,13 +437,13 @@ def save_frame(key, **arrays):
     _save_state(FRAME_FOLDER, key, arrays, FRAME_MAX_BYTES)
 
 
-def _save_state(folder, key, arrays, max_bytes):
+def _save_state(folder, key, arrays, max_bytes, compressed=False):
     file = _state_file(folder, key)
     file.parent.mkdir(parents=True, exist_ok=True)
     tmp = file.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp, "wb") as f:
-            np.savez(f, **arrays)
+            (np.savez_compressed if compressed else np.savez)(f, **arrays)
         os.replace(tmp, file)  # atomic: a preview never reads half a state
     except OSError:
         tmp.unlink(missing_ok=True)

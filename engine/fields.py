@@ -470,9 +470,27 @@ def sampled_body(values, start, voxel, bounds=None):
     return Field(fn, _digest("sampled", samples.key, start, voxel), "body", np.asarray(bounds, dtype=np.float64))
 
 
-def spline_values(samples, start, voxel, axes, xp):
+def sampled_values(values, start, voxel, name="values"):
+    """A smooth field of values at samples `voxel` mm apart, the first at `start`: `sampled_body`'s cubic B-spline,
+    but beyond the samples the values at their edge (no distance added), and no bounds. Its range is the samples'
+    (an offset by it grows a body's bounds by its largest value). Shape optimization's move (`fea.shape`)."""
+    array = np.ascontiguousarray(values, dtype=np.float32)
+    if array.ndim != 3 or min(array.shape) < 4:
+        raise ValueError("sampled values need at least 4 samples along each axis")
+    samples = Shared(array)
+    start, voxel = tuple(float(v) for v in start), float(voxel)
+
+    def fn(ctx):
+        return spline_values(samples.get(), start, voxel, ctx.grid.axes(), ctx.xp, beyond=False)
+    return Field(fn, _digest("sampled values", samples.key, start, voxel), name,
+                 range=(float(array.min()), float(array.max())))
+
+
+def spline_values(samples, start, voxel, axes, xp, beyond=True):
     """`sampled_body`'s values: the cubic B-spline with `samples` (3D, `voxel` mm apart, the first at `start`) as
-    its control values, at the positions `axes` (three float64 arrays: a grid's axes, or a part of them)."""
+    its control values, at the positions `axes` (three float64 arrays: a grid's axes, or a part of them).
+    `beyond`: past the samples, the distance out is added to the edge's values (a body's); else the edge's values."""
+    add_beyond = beyond
     shape = samples.shape
     first, weights, beyond = [], [], []
     for k, positions in enumerate(axes):
@@ -492,7 +510,7 @@ def spline_values(samples, start, voxel, axes, xp):
             term = xp.take(out, at + tap, axis=k) * xp.asarray(weights[k][tap].reshape(across))
             total = term if total is None else total + term
         out = total
-    if any(float(b.max()) > 0 for b in beyond):
+    if add_beyond and any(float(b.max()) > 0 for b in beyond):
         x, y, z = (xp.asarray(b.reshape([-1 if a == k else 1 for a in range(3)])) for k, b in enumerate(beyond))
         out = out + xp.sqrt(x * x + y * y + z * z).astype(np.float32)
     return out

@@ -57,6 +57,8 @@ WARM_POWER_ITERATIONS = 3
 EIG_MARGIN = 1.15
 DIAG_EPS = 1e-12         # a DOF with a diagonal below this (relative) has no material: left out
 DENSE_FILL = 0.5         # levels at least this full go in slabs of the whole grid, emptier ones element by element
+JOINT_TOL = 1e-2         # Joints: each free motion's response of the part, solved this far for the preconditioner
+JOINT_MAXITER = 40
 # MIXED precision (float32 hierarchies, i.e. the GPU): conjugate gradients and the fine-level
 # product in float64, the multigrid preconditioner (most of the work) in float32. All-float32 CG
 # reported a residual of 7.6e-6 while the bracket bent 3.60 mm instead of 4.21: for smooth, nearly
@@ -492,6 +494,69 @@ def _direct_solver(level, dtype, symmetric=False, made=None):
     return solve
 
 
+class Joints:
+    """Supports whose faces move as one rigid piece with some motions left free (a ball joint turns, a link moves
+    across its line): their nodes are fixed DOFs of the hierarchy, so the multigrid holds them still, and each free
+    motion is an extra unknown of the conjugate gradients (theta), a mode: the displacements of those nodes per
+    unit of it. nodes: flat node numbers (n,); modes: (m, n, 3), orthonormal (model.support_joints).
+
+    The preconditioner (`prepare`): each mode moves the part with it, W = K_uu^-1 K_u G (the free DOFs' response,
+    solved roughly), and theta is preconditioned by the stiffness of those coupled motions, S = (G - W)^T K (G - W).
+    With G^T K G alone (the faces moved, the part held) a suspension upright's turn about its kingpin, held only
+    by a tie rod, was left to the conjugate gradients: 3-4x the iterations of clamped supports."""
+
+    def __init__(self, nodes, modes, xp=np):
+        self.xp = xp
+        self.nodes = xp.asarray(np.asarray(to_host(nodes), dtype=np.int64))
+        self.modes = xp.asarray(np.asarray(to_host(modes), dtype=np.float64))
+        self.m = int(self.modes.shape[0])
+        self.W = None         # (m, X, Y, Z, 3): each mode's response of the free DOFs (0 on the fixed ones)
+        self.S_inv = None     # (m, m) host: the inverse of the coupled motions' stiffness
+
+    def add(self, u, theta):
+        """u += the displacements of the joints' faces moved by theta (u's joint DOFs are 0 before)."""
+        flat = u.reshape(-1, 3)
+        flat[self.nodes] += self.xp.tensordot(self.xp.asarray(theta, dtype=u.dtype), self.modes, axes=1)
+
+    def project(self, y):
+        """G^T y: the generalized forces of the free motions (host float64, (m,))."""
+        return np.asarray(to_host(self.xp.tensordot(self.modes, y.reshape(-1, 3)[self.nodes], axes=2)),
+                          dtype=np.float64)
+
+    def prepare(self, level, free, solve, start=None, dtype=np.float64):
+        """W and S for the exact fine level `level`; solve(f, u0) solves K_uu w = f roughly (the plain multigrid
+        CG); start: a former W to start from (topology's last iteration)."""
+        xp = self.xp
+        u = xp.zeros(level.nodes + (3,), dtype=np.float64)
+        W = xp.zeros((self.m,) + u.shape, dtype=dtype)
+        for k in range(self.m):
+            u.fill(0)
+            self.add(u, np.eye(self.m)[k])
+            w0 = None if start is None or start.shape != W.shape else start[k]
+            W[k] = solve(level.apply(u, masked=False) * free, w0)
+        S = np.zeros((self.m, self.m))
+        for k in range(self.m):
+            u.fill(0)
+            self.add(u, np.eye(self.m)[k])
+            u -= W[k]
+            y = level.apply(u, masked=False)
+            S[:, k] = self.project(y) - np.asarray(to_host(xp.tensordot(W, y, axes=y.ndim)), dtype=np.float64)
+        S = 0.5 * (S + S.T)
+        if not np.all(np.isfinite(S)) or np.linalg.eigvalsh(S)[0] <= 0:
+            raise ValueError("a joint's faces are not on the part")
+        self.W, self.S_inv = W, np.linalg.inv(S)
+
+    def precondition(self, precondition, r, r_t):
+        """The free DOFs by the multigrid, theta by S, coupled through W (T diag(M, S^-1) T^T, T = [I, -W; 0, I]:
+        symmetric positive definite whatever W is)."""
+        xp = self.xp
+        t_t = r_t - np.asarray(to_host(xp.tensordot(self.W, r, axes=r.ndim)), dtype=np.float64)
+        z = precondition(r)
+        z_t = self.S_inv @ t_t
+        z -= xp.tensordot(xp.asarray(z_t, dtype=self.W.dtype), self.W, axes=1)
+        return z, z_t
+
+
 class Hierarchy:
     """The stiffness operator of a grid of elements and its multigrid preconditioner.
 
@@ -501,9 +566,12 @@ class Hierarchy:
     operator on the same grid (its lmax estimates start from those vectors; [] = from random ones):
     `self.power` then holds this one's vectors for the next. direct_fill: the coarsest level is the finest
     one whose factorization (without pivots) is predicted to keep at most this many nonzeros (_finest_direct;
-    static analysis); 0 = the last of `coarsenings` (topology, which factorizes every iteration)."""
+    static analysis); 0 = the last of `coarsenings` (topology, which factorizes every iteration). joints: None, or
+    (flat node numbers, modes) of supports whose faces turn or slide (`Joints`; their nodes must be in `fixed`);
+    joint_start: a former hierarchy's `joints.W` for the same joints, to start their preconditioner from."""
 
-    def __init__(self, scale, KE, fixed, coarsenings, xp=np, dtype=np.float64, power=None, direct_fill=0):
+    def __init__(self, scale, KE, fixed, coarsenings, xp=np, dtype=np.float64, power=None, direct_fill=0,
+                 joints=None, joint_start=None):
         self.xp, self.dtype = xp, dtype
         shape = tuple(int(n) for n in scale.shape)
         for n, k in zip(shape, coarsenings):
@@ -563,6 +631,15 @@ class Hierarchy:
         # the exact operator for float32 solves (only the fine level, in float64)
         self.exact = None if dtype == np.float64 else self.levels[0].with_data(
             xp.asarray(scale_exact, dtype=np.float64), xp.asarray(KE, dtype=np.float64))
+        self.joints = None
+        if joints is not None and len(joints[0]):
+            self.joints = Joints(*joints, xp)
+            apply, precondition = self._operators()
+
+            def rough(f, u0):
+                return self._solve_plain(f, u0, JOINT_TOL, JOINT_MAXITER, None, apply, precondition, False)[0]
+            self.joints.prepare(self.exact or self.levels[0], self.free.astype(np.float64), rough, joint_start,
+                                np.float64 if dtype == np.float64 else np.float32)
 
     def _finest_direct(self, budget):
         """(level number, its (matrix, free DOFs, LU)): the finest level whose factorization keeps at most
@@ -621,19 +698,29 @@ class Hierarchy:
     def precondition(self, r):
         return self._vcycle(0, r)
 
+    def _operators(self):
+        """(K's product, the preconditioner) for float64 vectors (see MIXED above)."""
+        if self.exact is None:
+            return self.apply, self.precondition
+        low = self.dtype
+
+        def precondition(r):
+            return self.precondition(r.astype(low)).astype(np.float64)
+        return self.exact.apply, precondition
+
     def solve(self, f, u0=None, tol=1e-6, maxiter=1000, callback=None):
         """Solve K u = f on the free DOFs (u = 0 on the others). callback(iteration, relative
         residual) is called every iteration (progress, cancelling). Returns (u, iterations, residual);
-        u is float64 also when the hierarchy is float32 (see MIXED above)."""
-        xp = self.xp
-        if self.exact is None:
-            apply, precondition = self.apply, self.precondition
-        else:
-            low = self.dtype
-            apply = self.exact.apply
+        u is float64 also when the hierarchy is float32 (see MIXED above). With joints u includes their faces'
+        motion."""
+        apply, precondition = self._operators()
+        if self.joints is not None:
+            return self._solve_joints(f, u0, tol, maxiter, callback, precondition)
+        return self._solve_plain(f, u0, tol, maxiter, callback, apply, precondition)
 
-            def precondition(r):
-                return self.precondition(r.astype(low)).astype(np.float64)
+    def _solve_plain(self, f, u0, tol, maxiter, callback, apply, precondition, strict=True):
+        """`solve` without joints; strict False: what it got after maxiter (no NotConverged)."""
+        xp = self.xp
         free = self.free.astype(np.float64)
         f = xp.asarray(f, dtype=np.float64) * free
         u = xp.zeros_like(f) if u0 is None else xp.asarray(u0, dtype=np.float64) * free
@@ -671,4 +758,74 @@ class Hierarchy:
             beta = (rz - dot(r, z_old)) / rz_old if self.exact is not None else rz / rz_old
             p *= beta
             p += z
+        if not strict:
+            return u, maxiter, res
         raise NotConverged(f"the solver did not converge (residual {res:.1e} after {maxiter} iterations)", u, maxiter, res)
+
+    def _solve_joints(self, f, u0, tol, maxiter, callback, precondition):
+        """`solve` with the joints' free motions theta as unknowns beside the free DOFs: conjugate gradients on
+        [u; theta] with the operator [K_uu, K_u G; G^T K_u, G^T K G] (one product of K with u + G theta a step) and a
+        preconditioner coupling the multigrid for u (which holds the joints' faces still) with the joints' coupled
+        motions (`Joints.precondition`)."""
+        xp, J = self.xp, self.joints
+        level = self.exact or self.levels[0]
+        free = self.free.astype(np.float64)
+        f = xp.asarray(f, dtype=np.float64)
+        f_t = J.project(f)
+        f = f * free
+        if u0 is None:
+            u, theta = xp.zeros_like(f), np.zeros(J.m)
+        else:
+            u0 = xp.asarray(u0, dtype=np.float64)
+            u, theta = u0 * free, J.project(u0)   # (orthonormal modes: their least-squares fit)
+        work = xp.empty_like(f)
+
+        def product(v, t, out):
+            xp.copyto(work, v)
+            J.add(work, t)
+            level.apply(work, masked=False, out=out)
+            t_out = J.project(out)
+            out *= free
+            return t_out
+
+        def joined(full_u, t):
+            full_u = full_u.copy()
+            J.add(full_u, t)
+            return full_u
+
+        bnorm = math.sqrt(dot(f, f) + float(f_t @ f_t))
+        if bnorm == 0:
+            return joined(u, theta), 0, 0.0
+        r = xp.empty_like(f)
+        r_t = f_t - product(u, theta, r)
+        xp.subtract(f, r, out=r)
+        res = math.sqrt(dot(r, r) + float(r_t @ r_t)) / bnorm
+        if res <= tol:
+            return joined(u, theta), 0, res
+        z, z_t = J.precondition(precondition, r, r_t)
+        p, p_t = z.copy(), z_t.copy()
+        rz = dot(r, z) + float(r_t @ z_t)
+        q, tmp = xp.empty_like(p), xp.empty_like(p)
+        for it in range(1, maxiter + 1):
+            q_t = product(p, p_t, q)
+            alpha = rz / (dot(p, q) + float(p_t @ q_t))
+            u += xp.multiply(p, alpha, out=tmp)
+            theta = theta + alpha * p_t
+            r -= xp.multiply(q, alpha, out=tmp)
+            r_t = r_t - alpha * q_t
+            res = math.sqrt(dot(r, r) + float(r_t @ r_t)) / bnorm
+            if callback is not None:
+                callback(it, res)
+            if res <= tol:
+                return joined(u, theta), it, res
+            if not np.isfinite(res):
+                break
+            z_old, z_old_t = z, z_t
+            z, z_t = J.precondition(precondition, r, r_t)
+            rz, rz_old = dot(r, z) + float(r_t @ z_t), rz
+            beta = ((rz - dot(r, z_old) - float(r_t @ z_old_t)) / rz_old if self.exact is not None else rz / rz_old)
+            p *= beta
+            p += z
+            p_t = beta * p_t + z_t
+        raise NotConverged(f"the solver did not converge (residual {res:.1e} after {maxiter} iterations)",
+                           joined(u, theta), maxiter, res)

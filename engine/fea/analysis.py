@@ -58,6 +58,7 @@ class Model:
     notes: list = field(default_factory=list)
     forces: np.ndarray = None   # (cases, X, Y, Z, 3) N: every load case's
     cases: list = None          # their names ([None] without Load Case nodes)
+    joints: object = None       # supports whose faces turn or move (model.support_joints), or None
 
     def __post_init__(self):
         if self.forces is None:
@@ -107,9 +108,9 @@ def build_model(part, conditions, detail="medium", xp=np, cache=None, volume=Non
     phi = element_fill(part, grid, xp, cache, sub=FILL_SUB)
     if not (phi > 0).any():
         raise ConditionError("no material found in the part")
-    fixed, forces, cases, notes = apply_cases(grid, phi, conditions)
+    fixed, forces, cases, notes, joints = apply_cases(grid, phi, conditions)
     phi, more = _drop_loose(phi, fixed, np.abs(forces).sum(axis=0))   # (loaded in any case)
-    return Model(grid, phi, fixed, forces[0], notes + more, forces, cases)
+    return Model(grid, phi, fixed, forces[0], notes + more, forces, cases, joints)
 
 
 def solve(model, material, xp=np, dtype=np.float32, tol=TOLERANCE, callback=None):
@@ -132,7 +133,7 @@ def solve_cases(model, material, xp=np, dtype=np.float32, tol=TOLERANCE, callbac
     for precision in (dtype, np.float64):   # (float32 rounding can stop a slender part's multigrid: see Optimizer._solve)
         with trace.span("fea setup", xp=xp, elements=int(scale.size)):
             H = Hierarchy(scale, stiffness(material.nu), model.fixed, model.grid.coarsenings, xp, precision,
-                          direct_fill=direct_fill)
+                          direct_fill=direct_fill, joints=model.joints)
         us, its, res = [], 0, 0.0
         try:
             for k in (range(len(model.forces)) if cases is None else cases):

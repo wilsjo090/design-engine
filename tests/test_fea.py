@@ -674,6 +674,72 @@ def test_conditions_away_from_the_part_are_reported(beam):
         apply_conditions(*_grid_and_fill(beam), Conditions((Condition("fixed", far),)))
 
 
+def _reaction(model, material, u, lo):
+    """Force and moment (about the tip face's middle) the supports at x >= lo push back with."""
+    from engine.fea.element import stiffness
+    from engine.fea.solver import Level
+    level = Level(model.grid.shape, "fine", material.E * model.grid.h * model.phi, stiffness(material.nu), np)
+    Ku = level.apply(np.asarray(u), masked=False)
+    nodes = model.grid.origin + np.stack(np.meshgrid(*[np.arange(n) for n in model.grid.nodes], indexing="ij"),
+                                         axis=-1) * model.grid.h
+    at = (nodes[..., 0] >= lo) & model.fixed.any(axis=-1)
+    return Ku[at].sum(axis=0), np.cross(nodes[at] - [100, 5, 5], Ku[at]).sum(axis=0)
+
+
+def test_a_link_props_a_cantilever_and_a_ball_joint_lets_it_turn(beam):
+    # a uniformly loaded cantilever propped at its tip: the prop carries 3/8 of the load (Euler-Bernoulli) and no
+    # moment; clamped there, half the load and q L^2 / 12. A link along z carries nothing along the bar either
+    from engine.fea.analysis import solve_cases
+    q, L = 100.0, 100.0
+    pla = PRESETS["PLA"]
+    part = F.body_from_mesh(beam, 2.0)
+    root, tip, top = _face_triangles(beam, 0, 0.0), _face_triangles(beam, 0, 100.0), _face_triangles(beam, 2, 10.0)
+
+    def propped(**hold):
+        model = build_model(part, Conditions((Condition("fixed", root), Condition("fixed", tip, **hold),
+                                              Condition("load", top, amount=q, direction="-Z"))), h=1.0)
+        (u,), _, res = solve_cases(model, pla, tol=1e-8)
+        assert res <= 1e-8
+        return _reaction(model, pla, u, 99.5)
+    R, M = propped()
+    assert R[2] / q == pytest.approx(0.5, abs=0.01) and M[1] == pytest.approx(q * L / 12, rel=0.02)
+    R, M = propped(hold="link", direction="+Z")
+    assert R[2] / q == pytest.approx(0.375, rel=0.03)
+    assert np.abs(R[:2]).max() < 1e-6 * q and np.abs(M).max() < 1e-6 * q * L
+    R, M = propped(hold="ball joint")
+    assert R[2] / q == pytest.approx(0.375, rel=0.03) and np.abs(M).max() < 1e-6 * q * L
+
+
+def test_supports_that_let_the_part_turn_are_refused(beam):
+    part = F.body_from_mesh(beam, 2.0)
+    root, tip = _face_triangles(beam, 0, 0.0), _face_triangles(beam, 0, 100.0)
+    load = Condition("load", _face_triangles(beam, 2, 10.0), amount=10.0, direction="-Z")
+    # two ball joints: the bar turns about the line through them, its own axis
+    with pytest.raises(ConditionError, match=r"free to turn about an axis along \(-?1.00, -?0.00, -?0.00\) through "
+                                             r"\(50, 5, 5\)"):
+        build_model(part, Conditions((Condition("fixed", root, hold="ball joint"),
+                                      Condition("fixed", tip, hold="ball joint"), load)), h=2.0)
+    with pytest.raises(ConditionError, match="no hole's or pin's wall"):
+        Condition("fixed", root, hold="hinge").check()
+    # a fixed support with a joint: held
+    build_model(part, Conditions((Condition("fixed", root), Condition("fixed", tip, hold="ball joint"), load)), h=2.0)
+
+
+def test_a_joint_turns_about_its_ball_or_its_hole(beam):
+    import trimesh
+    ball = trimesh.creation.icosphere(subdivisions=3, radius=6.0)
+    ball.apply_translation([10, 20, 30])
+    cap = ball.triangles[ball.triangles_center[:, 2] < 28]      # a socket: the lower part of a ball
+    assert np.allclose(Condition("fixed", cap, hold="ball joint").joint_centre, [10, 20, 30], atol=0.1)
+    hole = trimesh.creation.cylinder(radius=5.0, height=20.0, sections=48)
+    wall = hole.triangles[np.abs(hole.triangles_center[:, 2]) < 9.9]
+    half = wall[wall.mean(axis=1)[:, 0] > 0]                    # half a hole's wall: its axis all the same
+    hinge = Condition("fixed", half, hold="hinge", offset=(0.0, 0.0, 3.0))
+    assert np.allclose(hinge.joint_centre, [0, 0, 3], atol=0.05)
+    turn = hinge.joint_modes(hinge.joint_centre[None] + [[5.0, 0.0, 0.0]])
+    assert turn.shape == (1, 1, 3) and np.allclose(np.abs(turn[0, 0]), [0, 5, 0], atol=1e-6)
+
+
 def _grid_and_fill(beam):
     model_part = F.body_from_mesh(beam, 2.0)
     from engine.fea.model import element_fill, make_grid
@@ -754,6 +820,20 @@ def test_settings_are_checked_and_notes_said_once(beam_step, beam):
             pytest.skip(f"the sample's faces do not make an analysis: {err}")
         said = [e["text"] for e in events if e["type"] == "message" and "bodies analysed as one piece" in e["text"]]
         assert len(said) == 1, said
+
+
+def test_fixed_faces_hold_as_a_joint(beam_step, beam):
+    from engine.graph import Evaluator, Graph, GraphError
+    recipe = _recipe(beam_step, beam)
+    fixed = recipe["nodes"]["fixed"]["inputs"]
+    fixed["hold"] = "hinge"           # the end face is no hole's wall
+    with pytest.raises(GraphError, match="no hole's or pin's wall"):
+        Evaluator(Graph.from_dict(recipe), workers=1, log=None).run(["fixed"])
+    fixed["hold"] = "ball joint"      # held by one ball joint alone, the bar swings about it
+    with pytest.raises(GraphError, match="free to turn about an axis"):
+        Evaluator(Graph.from_dict(recipe), workers=1, log=None).run(["static"])
+    out = Evaluator(Graph.from_dict(recipe), workers=1, log=None).run(["fixed"])["fixed"]["conditions"]
+    assert out.markers["hold"] == "ball joint" and np.allclose(out.markers["centre"], [0, 5, 5], atol=0.01)
 
 
 def test_load_case_nodes_feed_an_analysis(beam_step, beam):

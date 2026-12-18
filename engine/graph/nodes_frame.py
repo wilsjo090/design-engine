@@ -237,6 +237,10 @@ def frame(space, material, conditions, min_size, sizes, size_step, max_sizes, sa
             raise GraphError(str(err)) from err
         for n in result.notes:
             report_message(f"note: {n}")
+        joints = sorted({c.hold for c in conditions if c.kind == "fixed" and c.hold != "fixed"})
+        if joints:   # (the layout's supports are pinned nodes, the beam check's clamped; the body check holds as set)
+            report_message(f"note: the layout and the beam check hold every support's node in place ({' and '.join(joints)} "
+                           f"too, which only the body check lets turn or move as set)")
         r = result.report
         report_message(f"Frame Optimization done in {r['seconds']:.0f} s: {result.summary()}")
         return {"nodes": result.nodes, "bars": result.bars, "chains": result.chains, "sizes": result.sizes,

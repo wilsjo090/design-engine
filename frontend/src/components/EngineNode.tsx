@@ -186,7 +186,7 @@ function EyeIcon({ open }: { open: boolean }) {
  *  buttons say they do. */
 const OPTIMIZERS: Record<string, { run: string; stop: string }> = {
   'sim.topology': {
-    run: 'Find the stiffest shape for Keep %, or the lightest for the Safety factor (Optimize for; takes a while: the shape grows in the 3D view)',
+    run: 'Find the stiffest shape for Keep %, or the lightest for the Safety factor (Optimize for; takes a while: the shape grows in the 3D view), then fit it to its stress when Shape optimization is on',
     stop: 'Stop: keeps the shape so far; Optimize continues from it',
   },
   'sim.frame': {
@@ -412,6 +412,11 @@ function EngineNodeView({ id, data, selected }: NodeProps<EngineNode>) {
               onPointerDownCapture={linked[p.name] ? (e) => {
                 const wire = useStore.getState().edges.find((w) => w.target === id && w.targetHandle === p.name)
                 if (wire) pickUpWire(e, wire.id)
+              } : undefined}
+              // (React Flow starts a new wire from a dot on mousedown, which stopping pointerdown does not stop:
+              // a wire picked up and dropped on empty canvas then also opened the node palette for that one)
+              onMouseDownCapture={linked[p.name] ? (e) => {
+                if (e.button === 0 && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) e.stopPropagation()
               } : undefined} />
             {scrubbable
               ? <ScrubLabel label={p.label} value={value} integer={p.type === 'int'} range={p.slider}

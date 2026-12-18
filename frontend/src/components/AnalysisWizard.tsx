@@ -365,6 +365,7 @@ function SettingsStep({ made }: { made: Made }) {
   const r = made.result
   const detail = useStore((s) => String(valueOf(s, r, 'detail') ?? ''))
   const strength = useStore((s) => made.goal === 'topology' && valueOf(s, r, 'goal') === 'strength')
+  const fitting = useStore((s) => made.goal === 'topology' && String(valueOf(s, r, 'shape_opt') ?? 'off') !== 'off')
   const run = GOALS[made.goal].run
   return (
     <>
@@ -376,6 +377,8 @@ function SettingsStep({ made }: { made: Made }) {
             ? <Row node={r} port="safety" label="Safety factor" title="The stress may reach the material's strength divided by this, in every load case: higher is safer and heavier" />
             : <Row node={r} port="keep" label="Keep" title="How much of the design space's mass stays: less is lighter but bendier" />}
           <Row node={r} port="min_thickness" label="Min thickness" title="The thinnest member, for printing: empty = automatic (3 elements)" />
+          <Row node={r} port="shape_opt" label="Shape optimization" title="A last step after the result: its surface moved out where the stress is over the material's strength / Safety factor (strengthen: the peaks in tight bends), and also in where a member is well under it (lighten). One Static Analysis a round" />
+          {fitting && !strength && <Row node={r} port="safety" label="Safety factor" title="What Shape optimization aims at: the stress may reach the material's strength divided by this" />}
         </>
       )}
       {made.goal === 'frame' && (

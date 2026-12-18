@@ -297,7 +297,7 @@ list; pruning takes the most stress of any case); Frame Optimization takes one c
 in the 3D view and a legend (`CasePanel`: hover fades the other cases' arrows, click goes to the node);
 pasting a Load Case gives it the next free name and joins it after the end of its original's chain of
 cases (`pasteClip`; supports' and loads' body links are kept on any paste); the face menu's "add load"
-names the case each chain end is in (`perTail`). `element.py`: hex8 with Wilson's
+names the case each chain end is in (`perTail`). Supports that turn (Fixed Faces' Hold, `model.HOLDS`; FINDINGS "Supports that turn"): ball joint, hinge (about `hole_axis`) and link (its centre held along Direction only) move their faces as one rigid piece with some motions free: their nodes stay fixed DOFs of the multigrid, and each free motion is an extra unknown of the conjugate gradients (`solver.Joints`, `Hierarchy(joints=)`; `support_joints` from `apply_cases`, whose 5th result they are: orthonormal modes per joint at its held nodes, a fixed support's nodes staying fixed; `Model.joints`, `Problem.joints`); preconditioned through each motion's rough response of the part, W = K_uu^-1 K_u G (`JOINT_TOL`, topology starts each iteration's from the last, `joint_start`), and the stiffness of those coupled motions (with G^T K G alone the upright took 48-55 iterations a case instead of 13-15). The centre is where the faces' normal lines meet (`joint_centre`: a ball's centre, a hole's axis) plus Offset; `_check_held` refuses supports that leave a rigid motion free (two ball joints alone: the turn about the line through them, axis and point in the message); submodels hold a joint's nodes at the global displacements. Topology's result warns about a support whose boss stands apart from the part (`_loose_supports`, metadata `loose`). `element.py`: hex8 with Wilson's
 incompatible modes (bending exact on cubes). `solver.py`: matrix-free products (slabs for full
 levels, element lists for sparse ones), multigrid with Galerkin coarse levels and Chebyshev
 smoothing, CG; float32 hierarchies (GPU, and static analysis on the CPU) run CG and the fine
@@ -497,7 +497,7 @@ memory the CPU: the same code on either, `_modules` by the
 arrays' device; a fine result's 39.7M samples 87 -> 8.6 s; CuPy's pool given back between the steps; marching cubes
 on the host, since Warp's splits cells along other diagonals and the Taubin smoothing then moved vertices half a
 sample: the shape is the same to 1e-5 mm whichever ran it; extended straight out past the design space, the state's `space`
-mask, not into Avoid or the gap, from the nearest element inside, which the design space then crops;
+mask, not into Avoid or the gap, from the nearest element inside, which the design space then crops (except members lying along a face, touching it with their side: `_lying_along` tells them from plates on a face and members running into one by the spreads of the elements round each contact patch, and a kiss from a member flush all along a face by how far it touches its main face (`ALONG_SHORT`, `_main_face`: the contact's elements whose CAD normal is within `ALONG_FACE` of the commonest, since a leg bending round a concave knee touches both faces and joined read as long as a flush strip), and empties the patch by the CAD body's depth before the extension, so the strut stays round inside the face instead of a D-shaped flat on its crest; not with Avoid or Extrude along; FINDINGS "Members lying along a face");
 after smoothing, outside `crop` (the design space less Avoid) no sample is more solid than the nearest
 one inside it, and loose bits are found in `crop` itself: a surface bulging over a hole wall left
 paper-thin loose shells once cropped;
@@ -535,7 +535,8 @@ analysis (`paint="result"`, output `result`, None while Show is shape). Dead end
 `T.dead_ends`: regions of the design under `DEAD_SHARE` of the median stress that reach the surface and
 meet the rest through one patch, or carry nothing, `DEAD_IDLE`; with `reach`, only those sticking out
 farther than that): while optimizing, every `PRUNE_EVERY` iterations from projection sharpness
-`PRUNE_BETA` to the last, a solve with the design's own stiffness finds them (`Optimizer._prune`, quiet
+`PRUNE_BETA` to the last, a solve with the design's own stiffness finds them (`Optimizer._prune`; the tree of the supports' and
+loads' faces built once, `faces_tree`, each set of faces sampled once, `_face_points`; quiet
 patches of member surfaces included; its sensitivities come from the eroded design, where they look
 loaded): what lies farther than Min thickness (`min_member`) from what stays is emptied and kept empty
 (`pruned`, saved in the state; `_upper` caps growth at 0), nearer it is set to `PRUNE_REGROW` (a variable
@@ -575,10 +576,45 @@ a warning). `prepare(allow=)` skips the Keep % checks (target 1: the start is fu
 limit and `strength.identity()` in the key and leaves Keep %, Smoothness, Prefer and pruning out (not used: the volume
 objective empties what carries nothing). Max iterations 0 = auto: 125, strength `MAX_ITERATIONS` 300 (runs settle at
 110-140). The note adds the optimizer's highest stress, and when the checked part's safety factor is over `SAFETY_NEAR`
-(1.15 x) off the one asked, what to type (safety^2 / got): what is limited is the eroded design's element stress, before
-smoothing and fillets (the rounded L-bracket asked 2.25, got 3.83; the clevis 2.56). `CARRYING = False` (stress of the
+(1.15 x) off the one asked, what to type (safety^2 / got, never under the input's 1): what is limited is the eroded
+design's element stress, before smoothing and fillets (the rounded L-bracket asked 2.25, got 3.83; the clevis 2.56;
+with mixed cases asked 2, the clevis 2.44, the bolted wall bracket 3.73, the extruded hanger over 10: FINDINGS
+"With mixed load cases, in the editor"; and the other way, unsafe: an upright with nine combined cases asked 1.5
+and got 0.80, plates 3 elements thick read at their centres, FINDINGS "The clevis's knee, and an upright"). `CARRYING = False` (stress of the
 design itself) broke the load path at sharpness 16. Measured at medium on the GPU: rounded clevis 85 s (the prototype's
 319 s), the same 48.8 g at safety factor 2.56.
+
+**Shape optimization** (inputs `shape_opt` off / strengthen / strengthen and lighten and `shape_rounds`, Rounds,
+default `SHAPE_ROUNDS` 8, neither in the topology key; `engine/fea/shape.py`, `nodes_fea._fitted`; FINDINGS "Shape
+optimization of the peaks, a prototype" and "Shape optimization in the node"): after Mattheck's CAO, the finished part's
+surface moved round by round, one Static Analysis a round (the check's element h fixed at round 0's): out where the
+surface stress is over strength / Safety factor while the check's safety factor is under it (over it, what the samples
+read over the limit is where the check does not count it: the filleted motor mount at 2.05 for 2 moved by its wall
+bolts for ten rounds; Safety factor then shows in the stiffness mode too), and with lighten in
+where the highest stress across a member is under `LOW` of it while the part is over (1 + `SLACK`) x the target. The
+move D (mm, out > 0) is on samples about h / 2 apart (`shape.plan`, at most `MAX_SAMPLES`, `EDGE` samples at 0 round
+it), a cubic B-spline that keeps its edge's values beyond its samples (`fields.sampled_values`), taken off `_result`'s
+body before its crop (`_result`'s 5th result `extra`: `pre`, `rebuild(move)`, which crops as the body is and joins Keep
+again): where D is 0 the fillets, bosses, bars, Keep, Avoid and Edges stay exact. `shape.Fit` samples the uncropped body,
+the design space (with Keep, less Avoid) and Keep once; `Fit.step` is the prototype's rule: growth held at full height
+`GROW_AROUND` x h round each sample over the limit, then smoothed along the surface; the check's own peaks (cases, hot
+spots) counted within h of where they are; growth on the design space's faces spread over the thinnest member's width;
+nothing for stress within `SUPPORT_NEAR` (3 x h, as far as the check's `_near_supports`) of a support; trimming gated by the highest ratio across the member, never to
+under the thinnest member, never within the skin's reach of the faces of supports and loads. `shape.run`: round 0 is
+`_result`'s own analysis, the best round the lightest at `OK` x the target or more, else the safest; it stops when no move
+is over `STILL` x h (settled) or after Rounds; the next move is worked out after the last round too, so raising Rounds
+goes on exactly. Rounds run only on Optimize (`compute`), after the optimization; the state is saved after every round
+(`save_topology(compressed=True)`, key `_fit_key`: `_result_keys`' memo key, the target, lighten and
+`shape.identity()`): the best round's D and the next one at float16 (`PRECISION`: what a preview reads back is what was
+analysed, bit for bit, so its displacements come off the SSD), the history, `settled` and `blocked` (the share of the
+surface over the limit that lies on the design space's faces). A preview applies the best round saved (its analysis kept
+in `_FITTED`), or says "press Optimize to fit"; the card's Optimize is not finished while rounds are left (`fit_left`,
+before the result is built); a fit short of the target says why (`SHAPE_BLOCKED`). Each round shows in the 3D view
+(`Fit.view`). Measured in the node, medium, GPU checks, 10 rounds at most: upright 1.08 -> 1.50 for +0.3 g (664 g) in 2
+rounds, then settled; fork crown 0.98 -> 1.60 for +4.6 g (733 g); motor mount 1.44 -> 1.50, blocked by its design space's
+sharp inside edge (100% of the surface over the limit on its faces); lighten: clevis 54.8 -> 50.3 g, 2.46 -> 2.36,
+deflection +26%; wall bracket 16.5 -> 14.6 g, 3.73 -> 3.02, +36%; rocker 204.6 -> 174.9 g, 2.14 -> 2.10, +27%;
+20-30 s a round. A preview after a restart rebuilt the same body (key) on all six.
 
 **Frames** (`engine/frame/`, plan and status in docs/FRAME_PLAN.md; node Frame Optimization in
 `engine/graph/nodes_frame.py`, run on Optimize like Topology Optimization, results in `cache\frame`,
@@ -913,7 +949,7 @@ dialog (`/api/browse`), as it does with localStorage `fileDialog` = "editor".
 **Frontend** (`frontend/src`): one zustand store (`store.ts`) holds the graph, groups, face
 selections, visibility, run status, views, slices, paints, variants, the export queue and undo
 history (snapshots include groups and selections; undo/redo keep only what is drawn for nodes still
-shown, `shownOnly`); `graphConvert.ts` converts recipe JSON ↔ React
+shown, `shownOnly`; `remember` makes one step of changes to one input within 0.8 s, and of a whole value drag, `valueDragStarted`); `graphConvert.ts` converts recipe JSON ↔ React
 Flow (and a group ↔ its edit view with `groupIn`/`groupOut` nodes). Group specs are built in the
 browser (`groupSpec`). While a group is open, `nodes`/`edges` are its inner graph and the recipe's
 own are in `editing.outer`; `recipe()` composes both. Edits bump `graphVersion`, which triggers a
@@ -1039,7 +1075,7 @@ starts React Flow's reconnect from the wire's end anchor (`wires.pickUpWire`: a 
 `.react-flow__edgeupdater-target`, the dot's own pointerdown stopped; a labelled wire is drawn first), so it can
 be picked up from the dot or the wire's end. `NodeEditor.onReconnect` moves it (`store.reconnectEdge`, one undo
 step); `onReconnectEnd` (React Flow's `toHandle` is the nearest port, valid or not): an output there feeds the
-input instead, empty canvas removes the wire, anything else (a card, an unfitting input, outside the graph) keeps it. Frames in the graph (`graphFrames.ts`, `GraphFrameNode.tsx`; recipe key `frames`, store `graphFrames`,
+input instead, empty canvas removes the wire, anything else (a card, an unfitting input, outside the graph) keeps it (the dot's mousedown is stopped as well: React Flow started a new wire from it, whose drop opened the palette). A wire dropped on a port that cannot take it says why in the log (`NodeEditor.refusal`: the types, or a loop). Frames in the graph (`graphFrames.ts`, `GraphFrameNode.tsx`; recipe key `frames`, store `graphFrames`,
 in undo snapshots; not the bar frames of Frame Optimization, store `frames`): labelled boxes made round the
 selection (F, node menu, selection bar). Membership is by position (a node's or smaller frame's middle inside), so
 there are no member lists to keep up to date except a folded frame's `folded` (what it hid when folded; `hiddenBy`

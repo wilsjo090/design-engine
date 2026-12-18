@@ -254,6 +254,9 @@ def test_typed_values_are_checked_before_a_run():
     assert [m for n, m in g.problems() if n == "cut"] == ["B is not connected (a required input)"]
     g.nodes["cut"]["bypass"] = True
     assert not [m for n, m in g.problems() if n == "cut"]
+    # an empty number input has a field on the card: typing is as good as a wire
+    g.add("sum", "math.add", a=1.0)
+    assert [m for n, m in g.problems() if n == "sum"] == ["B is empty: type a number or connect a wire"]
 
 
 def test_face_lists_take_ranges_and_refuse_what_they_cannot_read():

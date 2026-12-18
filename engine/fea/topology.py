@@ -258,6 +258,7 @@ class Problem:
     skin: float = 0.0
     min_member: float = 0.0    # Min thickness, mm (at least MIN_MEMBER elements; `radius` without struts only)
     extrude: object = None     # Extrude along: the axis (0, 1, 2) members run straight through along, or None
+    joints: object = None      # supports whose faces turn or move (model.support_joints), or None
 
     def along(self, a):
         """Extrude along: `a` with the mean of the free elements of each grid line along the axis in each of
@@ -432,12 +433,28 @@ def _decreasing_root(f, lo=1e-9, hi=1e9, ftol=1e-5, rtol=1e-4, maxit=60):
     return math.exp(b)
 
 
-def _skin_points(condition, spacing):
-    """Points of a condition's faces the solid skin is kept around: all of them, except for a load
-    acting on part of its faces only (a bearing load: the contact side), where the rest is left to
-    the optimizer (the whole pin eye stayed solid although only its bottom carries the pin)."""
-    pts, _, normals = sample_triangles(condition.triangles, spacing, stretch=False)  # a near-face test
-    return pts[condition.presses(normals)] if len(pts) else pts
+def _face_points(conditions, spacing, pressed=False):
+    """Points about `spacing` apart on the conditions' faces (stretch=False: a near-face test), each set of
+    faces sampled once: loads in several cases often share their faces, and the clevis's seven loads on one
+    pin hole sampled 16M points, 2.5M of them distinct (a tree of them took 2.8 s, built every 5 iterations
+    to find dead ends). `pressed`: only the points the solid skin is kept around, all of a condition's
+    faces except for a load acting on part of them only (a bearing load: the contact side), where the rest
+    is left to the optimizer (the whole pin eye stayed solid although only its bottom carries the pin);
+    the points any condition on those faces keeps."""
+    sets = {}
+    for c in conditions:
+        tri = np.ascontiguousarray(c.triangles, dtype=np.float64)
+        sets.setdefault(tri.tobytes(), (tri, []))[1].append(c)
+    out = []
+    for tri, same in sets.values():
+        pts, _, normals = sample_triangles(tri, spacing, stretch=False)
+        if pressed and len(pts):
+            keep = np.zeros(len(pts), dtype=bool)
+            for c in same:
+                keep |= c.presses(normals)
+            pts = pts[keep]
+        out.append(pts)
+    return np.concatenate(out) if out else np.zeros((0, 3))
 
 
 def skin_reach(skin, min_thickness, h):
@@ -454,7 +471,7 @@ SKIN_BEYOND = 1.0   # mm past the skin its body's values are worked out at least
 
 def skin_body(conditions, reach, beyond=0.0):
     """The solid skin as a body of its own: everything within `reach` mm of the faces the skin is kept around
-    (`_skin_points`' rule on the triangles: all of a support's or load's, the contact side of a bearing load),
+    (`_face_points(pressed=True)`' rule on the triangles: all of a support's or load's, the contact side of a bearing load),
     as an exact distance, so that a boss round a hole is a true cylinder and not the elements the optimizer
     kept solid, smoothed (those stayed stepped at every Smoothing). Per connected piece of faces, in its box
     only: a piece of a cylinder (`frame.geometry._cylinder`) is measured as that cylinder: a hole's wall as a
@@ -538,7 +555,7 @@ def _gap_cells(space, grid, phi, conditions, keep_fill, gap, reach, xp, cache):
     if not len(cells):
         return near
     centres = grid.origin + (np.column_stack(np.unravel_index(cells, phi.shape)) + 0.5) * grid.h
-    pts = np.concatenate([sample_triangles(c.triangles, grid.h / 2, stretch=False)[0] for c in conditions])  # all faces
+    pts = _face_points(conditions, grid.h / 2)  # all faces
     exempt = np.zeros(phi.shape, dtype=bool)
     exempt.ravel()[cells[_face_tree(pts).query(centres, distance_upper_bound=reach + gap + 1e-9)[0] <= reach + gap]] = True
     if keep_fill is not None:
@@ -648,7 +665,7 @@ def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0,
         full = phi.copy()
         phi = np.where(emptied, 0.0, phi)
     try:
-        fixed, force, cases, notes = apply_cases(grid, phi, conditions)
+        fixed, force, cases, notes, joints = apply_cases(grid, phi, conditions)
         loaded = np.abs(force).sum(axis=0)   # (in any load case)
         if not loaded.any():   # (a compliance of 0: no sensitivities, and the design melts away)
             raise ConditionError("all of the load sits on Fixed Faces, so nothing bends and there is nothing to "
@@ -663,7 +680,9 @@ def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0,
     if keep_fill is not None and not (keep_fill > 0.5).any():
         notes.append("the Keep body is outside the design space: it stays in the result, but nothing joins it")
     if len(cases) > 1:
-        notes.append(f"{len(cases)} load cases ({', '.join(cases)}): stiff for each, one solve per case and iteration")
+        how = ("under the stress limit in each, two solves per case and iteration (the stress and its gradient)"
+               if strength else "stiff for each, one solve per case and iteration")
+        notes.append(f"{len(cases)} load cases ({', '.join(cases)}): {how}")
     if full is not None:
         full, _ = _drop_loose(full, fixed, loaded)
         left = float(phi.sum()) / float(full.sum())
@@ -681,7 +700,7 @@ def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0,
 
     # solid skin: elements within `reach` mm of the faces with supports and loads, so bolt holes and
     # contact faces stay
-    pts = np.concatenate([_skin_points(c, min(h, reach) / 2) for c in conditions])
+    pts = _face_points(conditions, min(h, reach) / 2, pressed=True)
     cells = np.flatnonzero(phi > 0)
     centres = grid.origin + (np.column_stack(np.unravel_index(cells, phi.shape)) + 0.5) * h
     near = _face_tree(pts).query(centres, distance_upper_bound=reach + 1e-9)[0] <= reach
@@ -767,6 +786,7 @@ def prepare(space, conditions, material, keep=30.0, min_thickness=0.0, skin=2.0,
     problem = Problem(grid, xp.asarray(phi, dtype=dtype), xp.asarray(solid), xp.asarray(domain & ~solid), fixed,
                       force, kern, norm, D, total, target, radius, material, xp, dtype, notes)
     problem.space = region
+    problem.joints = joints
     problem.empty_norm = 1.0 / float(kernel.sum())
     if full is not None:
         problem.full_phi = xp.asarray(full, dtype=dtype)
@@ -825,6 +845,7 @@ class Optimizer:
         self.last_step = None    # ... and its last step
         self.power = []          # the last iteration's lmax power vectors per multigrid level (warm starts)
         self._design = None      # (iteration, compliance of the design itself)
+        self._near = None        # dead ends: `faces_tree` of the conditions, built at the first pruning
         self.level = None        # with a coarse start: the detail of this problem (saved with the state)
         self.pruned = None       # bool: dead ends kept empty (problem.prune), None while there are none
         self._carry = None       # (`members_field`: which free element each fixed one copies)
@@ -936,7 +957,9 @@ class Optimizer:
                 return err.u, err.iterations, err.residual
 
         while True:
-            H = Hierarchy(scale, self.KE, p.fixed, p.grid.coarsenings, p.xp, self.precision, power=power)
+            H = Hierarchy(scale, self.KE, p.fixed, p.grid.coarsenings, p.xp, self.precision, power=power,
+                          joints=p.joints, joint_start=getattr(self, "_joint_w", None))
+            self._joint_w = None if H.joints is None else H.joints.W   # (the next iteration's preconditioner starts there)
             us, its = [], 0
             try:
                 for k, force in enumerate(p.force):
@@ -992,7 +1015,9 @@ class Optimizer:
         stress = np.sqrt(np.maximum(to_host(energy * xp.asarray(scale, dtype=energy.dtype)), 0.0))
         del H, us, energy
         density = np.asarray(to_host(rho), dtype=np.float32)
-        found, count = dead_ends(density, stress, p.grid.origin, p.grid.h, p.conditions, p.skin)
+        if self._near is None:
+            self._near = faces_tree(p.conditions, p.grid.h)
+        found, count = dead_ends(density, stress, p.grid.origin, p.grid.h, p.conditions, p.skin, tree=self._near)
         cut = (found > 0) & np.asarray(to_host(p.free), dtype=bool)
         if p.mirror:   # (only with its mirror image: the halves stay images, and the other one may be working)
             cut = to_host(p.symmetric(xp.asarray(cut, dtype=p.dtype))) >= 1.0 - 1e-6
@@ -1332,6 +1357,25 @@ def summary(history, full_compliance, iteration, compliance=None):
 
 # --- from densities to a body ------------------------------------------------------------------
 GROW_OUTSIDE = 2      # elements the densities are extended past the design space (cropped by it)
+# Members lying along a face of the design space, touching it with their side (`_lying_along`): the extension past
+# the design space carried their contact strip straight out and the crop cut it off flush, a short D-shaped flat with a
+# sharp rim on the strut's crest (a suspension upright's steering arm, struts along its edges: flats 9 mm wide, 3.5 mm
+# into the strut). Their contact elements are emptied before the smoothing, so the strut stays round inside the face;
+# plates on a face and members running into one keep their flat faces. Told apart by the elements round the contact
+# (limits between the kisses and the rest of 68 contacts: clevis, upright and wall bracket with eight sets of load
+# cases, FINDINGS "Members lying along a face"):
+ALONG_AXIS = 0.5      # the member's axis (the elements' widest spread) makes |cos| under this with the face's normal
+                      # (kisses up to 0.32; members running into a face from 0.58),
+ALONG_LONG = 0.40     # it is long (the second spread under this of the first: a joint, a plate's corner are not;
+                      # kisses up to 0.38, a leg by its bolt boss; the rest from 0.42)
+ALONG_ROUND = 0.30    # and round (the third over this of the second: a plate is thin along the normal; kisses from 0.35)
+ALONG_REACH = 2.5     # the elements looked at: within this many of the member's half thicknesses (at least 3)
+ALONG_SHORT = 1.4     # and on its main face it touches for less than this many of its thicknesses along it: a kiss
+                      # (0.3-1.0; flush strips by the clevis's top boss 1.9, a flush slab's side 2.9). The main face:
+ALONG_FACE = 25.0     # degrees, the contact's elements whose face normal is within this of the commonest one (a leg
+                      # bending round a clevis's knee touches both faces, 1.3-1.8 thicknesses joined, 0.7-1.0 on its
+                      # own; from 35 degrees the knee's fillet joined them again)
+ALONG_FADE = 1.0      # elements: the emptying fades out along the faces round the strip (Gaussian sigma)
 UPSAMPLE = 2          # the surface is found on a grid this much finer (trilinear), then smoothed
 SMOOTH_ITERATIONS = 10
 # Gaussian blur of the distance to the surface, sigma in elements (the node's Smoothing). An optimized
@@ -1445,7 +1489,14 @@ EVEN_CHUNK = 1 << 21             # samples worked on at a time (the temporaries 
 EVEN_HOLD = 3.0                  # samples: within this of a fixed body (a boss, Keep) the motion fades to none
 
 
-def dead_ends(density, stress, origin, h, conditions, skin, share=DEAD_SHARE, idle=DEAD_IDLE, reach=0.0):
+def faces_tree(conditions, h):
+    """The KD-tree `dead_ends` tells the elements by a support's or load's faces with, for a grid of
+    elements `h` mm: build it once for calls with the same conditions and grid."""
+    return _face_tree(_face_points(conditions, h / 2)) if conditions is not None and len(conditions) else None
+
+
+def dead_ends(density, stress, origin, h, conditions, skin, share=DEAD_SHARE, idle=DEAD_IDLE, reach=0.0,
+              tree=None):
     """The elements of the design (density >= 0.5) that carry next to nothing and lead nowhere, as
     region numbers 1..count (0 elsewhere), and count. `stress`: per element, e.g. a Static Analysis of
     the body made of them sampled at their centres. A region of elements whose stress is under `share` x
@@ -1455,7 +1506,8 @@ def dead_ends(density, stress, origin, h, conditions, skin, share=DEAD_SHARE, id
     member's neutral axis reaches no surface; a lightly loaded member meets the rest at both ends; a
     quiet patch of a member's surface sticks out nowhere (counted, the optimizer shaved members: 3871 of
     the 7123 elements it had locked after 300 iterations lay against them). Elements within the skin (at
-    least an element) and an element more of a support's or load's faces stay."""
+    least an element) and an element more of a support's or load's faces stay. `tree`: `faces_tree` of the
+    conditions, when it is at hand."""
     solid = np.asarray(density) >= 0.5
     if not solid.any():
         return np.zeros(solid.shape, dtype=np.int32), 0
@@ -1464,9 +1516,9 @@ def dead_ends(density, stress, origin, h, conditions, skin, share=DEAD_SHARE, id
     low = solid & (stress < share * median)
     if conditions is not None and len(conditions) and low.any():
         faces = max(float(skin), h) + h
-        pts = np.concatenate([sample_triangles(c.triangles, h / 2, stretch=False)[0] for c in conditions])
+        tree = tree if tree is not None else faces_tree(conditions, h)
         cells = np.argwhere(low)
-        near = _face_tree(pts).query(np.asarray(origin) + (cells + 0.5) * h, distance_upper_bound=faces)[0] <= faces
+        near = tree.query(np.asarray(origin) + (cells + 0.5) * h, distance_upper_bound=faces)[0] <= faces
         low[tuple(cells[near].T)] = False
     rest = solid & ~low
     out_from_rest = ndimage.distance_transform_edt(~rest, sampling=h) if reach > 0 and rest.any() else None
@@ -1630,6 +1682,31 @@ def _unreached(pieces, count, dropped, conditions, start, voxel):
     return missed
 
 
+def _loose_supports(pieces, count, dropped, conditions, start, voxel):
+    """Labels of the supports whose pieces carry no load (none of a load's faces on them, `_unreached`'s pieces):
+    a boss beside the part. A support holds nothing when the others hold the part without it: with every support
+    clamped, two ball joints held a suspension upright against turning on their own, and its tie rod's eye came out
+    of the optimization floating beside it."""
+    stays = np.ones(count + 1, dtype=bool)
+    stays[[0, *np.asarray(dropped, dtype=np.int64).tolist()]] = False
+    loaded = np.zeros(count + 1, dtype=bool)
+    supports = []
+    for c in conditions:
+        if not len(c.triangles):
+            continue
+        pts = sample_triangles(c.triangles, voxel, stretch=False)[0]
+        around = np.unique(_around(pieces, pts, start, voxel))
+        if c.kind == "fixed":
+            supports.append((c, around))
+        else:
+            loaded[around] = True
+    loaded &= stays
+    if not loaded.any():
+        return []
+    return [c.label or "a support" for c, around in supports
+            if stays[around].any() and not loaded[around[stays[around]]].any()]
+
+
 def cut_tips(values, level, inside, voxel, thickness, per_mm=1.0, start=np.zeros(3), conditions=(), cancel=None,
              backing=None):
     """`values` (samples `voxel` mm apart, solid where >= level) without the thin tips the design space's
@@ -1688,7 +1765,7 @@ def cut_tips(values, level, inside, voxel, thickness, per_mm=1.0, start=np.zeros
     del rest_h, solid_h
     if tips.any():
         for condition in conditions or ():
-            tips[_shares(pieces_h, count, _skin_points(condition, voxel), start, voxel) > TIP_FACE_SHARE] = False
+            tips[_shares(pieces_h, count, _face_points([condition], voxel, pressed=True), start, voxel) > TIP_FACE_SHARE] = False
     del pieces_h
     if not tips.any():
         return values, 0
@@ -1979,6 +2056,97 @@ def _level_keeping(values, space, count, limit):
     return float(xp.clip(xp.partition(flat, flat.size - count)[flat.size - count], -limit, limit))
 
 
+_STEPS = np.array([(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)])
+
+
+def _lying_along(density, region, depth=None):
+    """(how much to empty each element, 0..1, and how many members): where members lie along the faces of `region`
+    (the design space,
+    elements) touching them with their side. A contact patch is the solid elements in the region with a face
+    neighbour outside it, joined; per patch the solid elements within ALONG_REACH of the member's half thickness
+    (the deepest solid element near it) of its middle are taken as points, weighted by density, and their spreads
+    (the covariance's eigenvalues) tell a member lying along the face (ALONG_AXIS, ALONG_LONG, ALONG_ROUND) from a
+    plate on it, a joint or a member running into it; and ALONG_SHORT, how far along itself it touches its main face
+    (`_main_face`), a kiss from a member running flush along the face (a flat strip all along it is meant). Emptied:
+    the patch and the region's
+    boundary elements beside
+    it (its partly filled fringe, which the extension would carry out as well), fading out over ALONG_FADE beyond;
+    `depth` (mm, how deep each element's centre lies in the design space, the CAD body's distance; elements of h):
+    emptied fully within half an element of the face and not from 1.5 elements in (whole boundary elements emptied
+    left the elements' staircase on a curved face as terraces across a clevis's legs; faded into the elements
+    under the strip as well, the upright's steering arm bent 7% more and its stress rose 11%). Host arrays."""
+    rho = np.asarray(density, dtype=np.float32)
+    solid = (rho >= 0.5) & region
+    pad = np.pad(region, 1, constant_values=False)
+    out = np.zeros(region.shape + (3,), dtype=np.float32)   # the directions to the outside neighbours
+    for d in _STEPS:
+        sl = tuple(slice(1 + k, 1 + k + n) for k, n in zip(d, region.shape))
+        out += (~pad[sl])[..., None] * d.astype(np.float32)
+    boundary = region & (np.abs(out).sum(axis=-1) > 0)
+    # (joined round the design space's edges: a strut lying on an edge touches both faces, and split by face the part
+    # on one of them was left, a flat on the steering arm's top)
+    patches, count = ndimage.label(solid & boundary, np.ones((3, 3, 3), dtype=bool))
+    if not count:
+        return np.zeros(region.shape, dtype=np.float32), 0
+    thick = ndimage.distance_transform_edt(np.pad(solid, 1))[1:-1, 1:-1, 1:-1]   # (past the grid is empty too)
+    empty, members = np.zeros(region.shape, dtype=bool), 0
+    for k, sl in enumerate(ndimage.find_objects(patches), 1):
+        own = patches[sl] == k
+        at = np.argwhere(own) + [s.start for s in sl]
+        normal = out[tuple(at.T)].sum(axis=0)
+        if np.linalg.norm(normal) < 1e-6:
+            continue
+        normal /= np.linalg.norm(normal)
+        middle = at.mean(axis=0)
+        near = tuple(slice(max(s.start - 6, 0), s.stop + 6) for s in sl)
+        reach = max(3.0, ALONG_REACH * float(thick[near].max()))
+        box = tuple(slice(max(int(c - reach), 0), int(c + reach) + 1) for c in middle)
+        pts = np.argwhere(solid[box]) + [s.start for s in box]
+        pts = pts[np.linalg.norm(pts - middle, axis=1) <= reach]
+        if len(pts) < 8:
+            continue
+        w = rho[tuple(pts.T)].astype(np.float64)
+        q = pts - (w[:, None] * pts).sum(axis=0) / w.sum()
+        values, vectors = np.linalg.eigh(np.einsum("n,ni,nj->ij", w, q, q) / w.sum())
+        values, vectors = values[::-1], vectors[:, ::-1]
+        if values[0] <= 0 or values[1] <= 0:
+            continue
+        if not (abs(float(vectors[:, 0] @ normal)) < ALONG_AXIS and values[1] / values[0] < ALONG_LONG
+                and values[2] / values[1] > ALONG_ROUND):
+            continue
+        # (and it only touches its face for a short way: a member running flush along a face keeps its flat strip)
+        length = float(np.ptp(at[_main_face(at, out, depth)] @ vectors[:, 0])) + 1.0
+        if length < ALONG_SHORT * (2.0 * float(thick[near].max()) + 1.0):   # (elements across the member)
+            grown = ndimage.binary_dilation(patches == k, np.ones((3, 3, 3), dtype=bool)) & boundary
+            empty |= grown
+            members += 1
+    if not members:
+        return np.zeros(region.shape, dtype=np.float32), 0
+    around = np.maximum(empty, np.clip(2.0 * ndimage.gaussian_filter(empty.astype(np.float32), ALONG_FADE), 0.0, 1.0))
+    if depth is None:
+        return (around * boundary).astype(np.float32), members
+    return (around * np.clip(1.5 - depth, 0.0, 1.0)).astype(np.float32), members
+
+
+def _main_face(at, out, depth=None):
+    """Which of a contact patch's elements `at` (n, 3) lie on its main face: their face normals within ALONG_FACE of
+    the one most of them share. Normals: the CAD body's (`depth`'s gradient, elements), else the directions to the
+    outside neighbours (`out`) smoothed over 1.5 elements (the staircase of a slanted face points every which way)."""
+    lo = np.maximum(at.min(axis=0) - 4, 0)
+    box = tuple(slice(a, b + 5) for a, b in zip(lo, at.max(axis=0)))
+    local = tuple((at - lo).T)
+    if depth is not None:
+        block = np.asarray(depth[box], dtype=np.float64)
+        if min(block.shape) < 2:
+            return np.ones(len(at), dtype=bool)
+        n = -np.stack([g[local] for g in np.gradient(block)], axis=-1)
+    else:
+        n = np.stack([ndimage.gaussian_filter(out[box][..., i], 1.5)[local] for i in range(3)], axis=-1)
+    n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    agree = (n[:: max(1, len(n) // 256)] @ n.T) > math.cos(math.radians(ALONG_FACE))   # (a few hundred candidates)
+    return agree[np.argmax(agree.sum(axis=1))]
+
+
 def _density_mesh(density, phi, origin, h, upsample, smooth, blur, space, min_thickness, crop, cancel, conditions,
                   tips_under, xp=np, as_field=False, fixed=None, even=0.0, axis=None, avoid=None):
     """density_mesh (or, with `as_field`, density_field) on numpy or CuPy arrays (the result on the host either way)."""
@@ -2001,6 +2169,16 @@ def _density_mesh(density, phi, origin, h, upsample, smooth, blur, space, min_th
         # elements: nothing cuts those)
         centres = Grid.block(np.asarray(origin, dtype=np.float64) + h / 2, h, (0, 0, 0), region.shape)
         region = region & ~((np.asarray(phi) <= 0) & to_host(Context(centres, xp=xp).eval_full(avoid) < 0))
+    along = 0
+    if avoid is None and axis is None:   # (Walls' strips and an extrusion's members are flat where they meet faces)
+        depth = None
+        if crop is not None:   # (in elements: the CAD body's own distance, smooth along a curved face)
+            centres = Grid.block(np.asarray(origin, dtype=np.float64) + h / 2, h, (0, 0, 0), np.shape(region))
+            depth = -np.asarray(to_host(Context(centres, xp=xp).eval_full(crop)), dtype=np.float32) / h
+        fade, along = _lying_along(to_host(density), np.asarray(to_host(region), dtype=bool), depth)
+        del depth
+        if along:
+            density = (to_host(density) * (1.0 - fade)).astype(np.float32)
     inside = xp.pad(xp.asarray(region), g, mode="constant", constant_values=False)
     ext = xp.pad(xp.asarray(density, dtype=np.float32), g, mode="constant")
     # outside the design space each element takes the density of the nearest one inside: material
@@ -2117,6 +2295,7 @@ def _density_mesh(density, phi, origin, h, upsample, smooth, blur, space, min_th
             values = xp.where(xp.isin(pieces, xp.asarray(small)), xp.minimum(values, level - voxel),
                               values).astype(np.float32)
     unreached = _unreached(to_host(pieces), count, small, conditions, start, voxel)
+    loose = _loose_supports(to_host(pieces), count, small, conditions, start, voxel) if count > 1 else []
     del pieces
     if crop is not None:
         # outside the crop no more solid than the sample of it nearest by, so the surface runs straight out
@@ -2133,7 +2312,9 @@ def _density_mesh(density, phi, origin, h, upsample, smooth, blur, space, min_th
         raise ConditionError("no material left (every density is below 0.5)")
     metadata = {"thickened": thickened,   # share of material added for the min thickness
                 "tips": tips,             # thin tips cut off
-                "unreached": unreached}   # loads the shape leaves in the air (`_unreached`)
+                "along": along,           # members lying along a face, kept round inside it (`_lying_along`)
+                "unreached": unreached,   # loads the shape leaves in the air (`_unreached`)
+                "loose": loose}           # supports whose boss stands apart (`_loose_supports`)
     if as_field:
         step()
         values = _far_distances(_as_distances(values, voxel), voxel)

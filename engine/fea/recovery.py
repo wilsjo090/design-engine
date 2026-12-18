@@ -278,7 +278,11 @@ def submodel(part, conditions, material, model, us, centre, radius, xp=np, cache
     phi[:, :, n:] = 0.0
     edge = np.zeros(grid.nodes, dtype=bool)
     edge[[0, n], :, :] = edge[:, [0, n], :] = edge[:, :, [0, n]] = True
-    held, forces, _, _ = apply_cases(grid, phi, conditions, partial=True)
+    held, forces, _, _, joints = apply_cases(grid, phi, conditions, partial=True)
+    # a joint's faces (a ball joint, a link) move with the part: held at the global displacements, as the box's faces
+    moving = np.zeros(grid.nodes, dtype=bool)
+    if joints is not None:
+        moving.reshape(-1)[joints[0]] = True
     # pieces held by neither the box's faces nor a support (a loose bit the analysis left out) would float
     phi, _ = _drop_loose(phi, held | (edge & active_nodes(phi))[..., None], np.zeros(grid.nodes + (3,)))
     act = active_nodes(phi)
@@ -294,7 +298,7 @@ def submodel(part, conditions, material, model, us, centre, radius, xp=np, cache
     for u, f in zip(us, forces):
         ug = _extended(np.asarray(to_host(u), dtype=np.float64)[a[0]:b[0], a[1]:b[1], a[2]:b[2]], act_g)
         u0 = _trilinear(ug, g.origin + a * g.h, g.h, pos).reshape(grid.nodes + (3,))
-        u0[held] = 0.0
+        u0[held & ~moving[..., None]] = 0.0
         u0[~act] = 0.0
         r = f - np.asarray(level.apply(u0, masked=False))
         r[fixed] = 0.0

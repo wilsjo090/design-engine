@@ -32,6 +32,13 @@ FIXED_NEAR = 0.2          # a support fixes the corners whose trilinear weight i
 DIRECTIONS = ("into the face", "out of the face", "+X", "-X", "+Y", "-Y", "+Z", "-Z", "custom")
 LOAD_KINDS = ("force", "pressure", "bearing", "torque")
 OFFSET_KINDS = ("force", "bearing")   # loads acting at a point, which Offset moves off the faces
+# How a support holds its faces. fixed: every node still (bolted, glued, clamped). The others move the faces as one
+# rigid piece with some motions free (solver.Joints): ball joint turns every way about its centre, hinge about its
+# hole's axis, link holds its centre only along its Direction (a tie rod, a strut pinned at both ends). With every
+# support clamped, two ball joints held a suspension upright against turning on their own, and the tie rod's eye
+# came out of topology optimization loose, floating beside the part.
+HOLDS = ("fixed", "ball joint", "hinge", "link")
+JOINT_RIGID = 1e-6   # supports that leave a rigid motion this free (relative) do not hold the part: refused
 
 
 # A bearing load on the wall of a hole (or round a pin) presses square to the hole's axis: of a direction that is
@@ -194,6 +201,7 @@ class Condition:
     faces: np.ndarray = field(default=None, repr=False, compare=False)
     bodies: np.ndarray = field(default=None, repr=False, compare=False)
     case: str = None                # the load case (Load Case node) a load belongs to; None: every case
+    hold: str = "fixed"             # supports: HOLDS (Direction / Vector a link's line, Offset moves the centre)
 
     @property
     def key(self):
@@ -206,6 +214,8 @@ class Condition:
             parts += ("radial part",)   # (results from before only that part was applied are not reused)
         if self.case is not None:
             parts += (("case", self.case),)
+        if self.kind == "fixed" and self.hold != "fixed":   # (fixed supports keep their keys)
+            parts += (("hold", self.hold, tuple(float(v) for v in self.offset)),)
         return _digest(*parts)
 
     @property
@@ -317,6 +327,61 @@ class Condition:
         if self.kind == "load" and len(self.triangles):
             self.traction(np.zeros((0, 3)), np.zeros((0, 3)))
             self.arrow()
+        if self.kind == "fixed" and self.hold != "fixed" and len(self.triangles):
+            self.joint_modes(np.zeros((1, 3)))
+
+    @cached_property
+    def joint_centre(self):
+        """The point a joint's faces turn about: where their normal lines come closest together (a ball's centre;
+        on a hole's or pin's wall its axis, at the middle of the faces along it), pulled weakly to the faces'
+        centre where the normals leave it open (along an axis, on a flat face), plus Offset."""
+        t = np.asarray(self.triangles, dtype=np.float64).reshape(-1, 3, 3)
+        cross = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+        double = np.linalg.norm(cross, axis=1)
+        area, centre = float(0.5 * double.sum()), self.geometry[1]
+        if area <= 0:
+            return centre + np.asarray(self.offset, dtype=float)
+        n = cross / np.maximum(double, 1e-300)[:, None]
+        a = 0.5 * double
+        across = np.eye(3)[None] - n[:, :, None] * n[:, None, :]          # (k, 3, 3): off each normal line
+        M = np.einsum("k,kij->ij", a, across) + 1e-3 * area * np.eye(3)
+        rhs = np.einsum("k,kij,kj->i", a, across, t.mean(axis=1)) + 1e-3 * area * centre
+        return np.linalg.solve(M, rhs) + np.asarray(self.offset, dtype=float)
+
+    def joint_axis(self):
+        """A hinge's axis or a link's line (a unit vector), None for the other supports."""
+        if self.kind != "fixed" or self.hold not in ("hinge", "link"):
+            return None
+        if self.hold == "hinge":
+            return self.hole_axis
+        if self.direction in ("into the face", "out of the face"):
+            line = self.geometry[3]
+            if np.linalg.norm(line) < 0.5:
+                raise ConditionError(f"{self.label or 'link'}: a link on a hole or on faces facing several ways "
+                                     f"needs the direction of its line, e.g. +Y")
+            return line / np.linalg.norm(line)
+        return direction_vector(self.direction, self.vector)
+
+    def joint_modes(self, points):
+        """The motions a joint's faces are free to make, as displacements at `points` (n, 3) per unit of each:
+        (m, n, 3); none for a fixed support."""
+        if self.kind != "fixed" or self.hold == "fixed":
+            return np.zeros((0, len(points), 3))
+        if self.hold not in HOLDS:
+            raise ConditionError(f"hold must be one of: {', '.join(HOLDS)}")
+        r = np.asarray(points, dtype=np.float64) - self.joint_centre
+        turns = [np.cross(e, r) for e in np.eye(3)]
+        if self.hold == "ball joint":
+            return np.stack(turns)
+        if self.hold == "hinge":
+            axis = self.hole_axis
+            if axis is None:
+                raise ConditionError(f"{self.label or 'hinge'}: a hinge turns about the axis of a hole or pin, and "
+                                     f"these faces are no hole's or pin's wall (pick the wall itself; for a joint "
+                                     f"that turns every way: Hold ball joint)")
+            return np.cross(axis, r)[None]
+        side = np.linalg.svd(self.joint_axis()[None])[2][1:]            # two directions square to the line
+        return np.concatenate([np.broadcast_to(side[:, None, :], (2,) + r.shape), np.stack(turns)])
 
     def presses(self, normals):
         """Where the load acts on its own (not counting an offset's moment): a bearing load only on
@@ -574,8 +639,9 @@ def marker_samples(condition, count=24):
     return pts, np.where(norm > 0, dirs / np.maximum(norm, 1e-300), -normals), sizes, tri
 
 
-def apply_conditions(grid, phi, conditions, partial=False):
-    """Fixed DOFs (X, Y, Z, 3) bool, nodal forces (X, Y, Z, 3) in N, and notes for the report.
+def apply_conditions(grid, phi, conditions, partial=False, held_by=None):
+    """Fixed DOFs (X, Y, Z, 3) bool, nodal forces (X, Y, Z, 3) in N, and notes for the report. held_by: a dict
+    that gets every support's held nodes (flat numbers) by its key.
 
     Points sampled on the chosen faces (h/3 apart) are located in the grid. Supports: the nodes of
     the element around a point that are near it (within 0.8 h along each axis; on a face lying on
@@ -625,6 +691,8 @@ def apply_conditions(grid, phi, conditions, partial=False):
             close = ends >= FIXED_NEAR
             near = close[:, cx, 0] & close[:, cy, 1] & close[:, cz, 2]
             fixed.reshape(-1, 3)[flat[on & near]] = True
+            if held_by is not None:
+                held_by[cond.key] = np.unique(flat[on & near])
             continue
         w = ends[:, cx, 0] * ends[:, cy, 1] * ends[:, cz, 2]
         ws = w * on
@@ -670,15 +738,103 @@ def apply_conditions(grid, phi, conditions, partial=False):
 def apply_cases(grid, phi, conditions, partial=False):
     """`apply_conditions` for every load case (`Conditions.cases`): fixed DOFs (the supports, the same
     in every case), nodal forces (cases, X, Y, Z, 3), the cases' names ([None] without Load Case
-    nodes) and the notes (each once)."""
-    fixed, forces, names, notes = None, [], [], []
+    nodes), the notes (each once) and the joints (`support_joints`: None without any)."""
+    fixed, forces, names, notes, held_by = None, [], [], [], {}
     for name, subset in conditions.cases():
         try:
-            held, force, more = apply_conditions(grid, phi, subset, partial)
+            held, force, more = apply_conditions(grid, phi, subset, partial, held_by)
         except ConditionError as err:
             raise ConditionError(f"{name}: {err}" if name else str(err)) from err
         fixed = held if fixed is None else fixed | held
         forces.append(force)
         names.append(name)
         notes += [n for n in more if n not in notes]
-    return fixed, np.stack(forces), names, notes
+    joints, more = support_joints(grid, conditions, fixed, held_by, partial)
+    return fixed, np.stack(forces), names, notes + more, joints
+
+
+def support_joints(grid, conditions, fixed, held_by, partial=False):
+    """(joints, notes): the supports that leave their faces free to turn or move (Hold other than fixed) as
+    (flat node numbers (n,), modes (m, n, 3), orthonormal: solver.Joints), or None. A node a fixed support holds
+    stays fixed, one of two joints goes with the first. Unless partial, refused when the supports together leave
+    the part free to move or turn (two ball joints alone let it turn about the line through them)."""
+    supports, seen = [], set()
+    for c in conditions:
+        if c.kind == "fixed" and c.key not in seen and c.key in held_by:
+            seen.add(c.key)
+            supports.append(c)
+    joints = [c for c in supports if c.hold != "fixed"]
+    if not joints:
+        return None, []
+    taken = np.zeros(int(np.prod(grid.nodes)), dtype=bool)
+    for c in supports:
+        if c.hold == "fixed":
+            taken[held_by[c.key]] = True
+    groups, notes = [], []
+    for c in joints:
+        idx = held_by[c.key][~taken[held_by[c.key]]]
+        taken[idx] = True
+        if not len(idx):
+            continue
+        raw = c.joint_modes(_node_points(grid, idx))
+        _, size, basis = np.linalg.svd(raw.reshape(len(raw), -1), full_matrices=False)
+        basis = basis[size > 1e-6 * size.max()]
+        groups.append((c, idx, basis.reshape(len(basis), len(idx), 3)))
+        if not partial:
+            centre = ", ".join(f"{v:.4g}" for v in c.joint_centre)
+            how = {"ball joint": "turns freely about", "hinge": "turns about its axis through",
+                   "link": "holds only along its line, at"}[c.hold]
+            notes.append(f"{c.label or c.hold}: {how} ({centre}) mm")
+    if not groups:
+        return None, notes
+    idx = np.concatenate([g[1] for g in groups])
+    modes = np.zeros((sum(len(g[2]) for g in groups), len(idx), 3))
+    row = col = 0
+    for _, i, basis in groups:
+        modes[row:row + len(basis), col:col + len(i)] = basis
+        row, col = row + len(basis), col + len(i)
+    if not partial:
+        _check_held(grid, fixed, groups)
+    return (idx, modes), notes
+
+
+def _node_points(grid, idx):
+    return np.asarray(grid.origin) + np.stack(np.unravel_index(idx, grid.nodes), axis=-1) * grid.h
+
+
+def _check_held(grid, fixed, groups):
+    """ConditionError when the supports leave the part a rigid motion: for the six rigid motions, how much of each
+    every support holds back (a fixed node all of it, a joint what its free motions cannot follow)."""
+    held = fixed.reshape(-1, 3).any(axis=1)
+    for _, idx, _ in groups:
+        held[idx] = False
+    pts = _node_points(grid, np.concatenate([np.flatnonzero(held)] + [g[1] for g in groups]))
+    centre = pts.mean(axis=0)
+    reach = max(float(np.sqrt(((pts - centre) ** 2).sum(axis=1).mean())), grid.h)
+
+    def rigid(p):   # (6, n, 3): three moves, three turns about the supports' middle (scaled to a move's size)
+        r = (p - centre) / reach
+        return np.concatenate([np.broadcast_to(np.eye(3)[:, None, :], (3,) + r.shape),
+                               np.stack([np.cross(e, r) for e in np.eye(3)])])
+
+    R = rigid(_node_points(grid, np.flatnonzero(held))).reshape(6, -1)
+    Q = R @ R.T
+    for _, idx, basis in groups:
+        R = rigid(_node_points(grid, idx)).reshape(6, -1)
+        B = basis.reshape(len(basis), -1)
+        R = R - (R @ B.T) @ B
+        Q += R @ R.T
+    values, vectors = np.linalg.eigh(Q)
+    if values[0] > JOINT_RIGID * values[-1]:
+        return
+    v = vectors[:, 0]
+    move, turn = v[:3], v[3:] / reach
+    if np.linalg.norm(v[3:]) > 0.3:
+        axis = turn / np.linalg.norm(turn)
+        at = centre + np.cross(turn, move) / float(turn @ turn)    # the point on the axis nearest the middle
+        what = (f"to turn about an axis along ({', '.join(f'{x:.2f}' for x in axis)}) through "
+                f"({', '.join(f'{x:.4g}' for x in at)}) mm")
+    else:
+        what = f"to move along ({', '.join(f'{x:.2f}' for x in move / np.linalg.norm(move))})"
+    raise ConditionError(f"the supports leave the part free {what}: hold it somewhere else too (where a tie rod or "
+                         f"strut holds it: Hold link along it), or make a support fixed")

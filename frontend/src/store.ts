@@ -320,6 +320,9 @@ function groupsUsed(types: string[], groups: Record<string, GroupDef>) {
   return out
 }
 
+/** When the value drag going on (`valueDrag`) began: its changes are one undo step (`remember`). */
+let valueDragStarted = 0
+
 /** History entry for the state *before* a change. Rapid edits of the same kind (typing a number,
  *  nudging with arrow keys, dragging a value) collapse into one undo step. */
 function remember(s: State, kind: string): Pick<State, 'past' | 'future'> {
@@ -327,7 +330,10 @@ function remember(s: State, kind: string): Pick<State, 'past' | 'future'> {
   const now = Date.now()
   // One gesture can fire several changes (deleting a node also removes its wires): one step.
   if (last && now - last.at < 50) return { past: s.past, future: [] }
-  if (last && last.kind === kind && kind.startsWith('input:') && now - last.at < 800) {
+  // a value typed or nudged within 0.8 s of the last change to it, or dragged (a slider, a scrubbed label) since
+  // the press: one step (a drag whose pointer rested for a second was two or three)
+  const dragging = s.valueDrag && last && last.at >= valueDragStarted
+  if (last && last.kind === kind && kind.startsWith('input:') && (dragging || now - last.at < 800)) {
     return { past: [...s.past.slice(0, -1), { ...last, at: now }], future: [] }
   }
   const snap: Snapshot = {
@@ -893,8 +899,12 @@ export const useStore = create<State>((set, get) => ({
           // refining: the next quality, if this preview showed what works (also around a failing node),
           // a finer one would show more and nothing has changed since it was asked for. Views kept from
           // a finer run count as what they are (no run that would change nothing). Not when the failing node
-          // left nothing to show: the same error was then run and logged at every quality
-          if (run && run.mode === 'preview' && s.refine && !e.cancelled && (e.ok || (e.left_out && e.shown)) && e.sharper &&
+          // left nothing to show: the same error was then run and logged at every quality (the engine's `shown`
+          // counts the views it was asked for, also those of nodes it left out: a body cut off from its chain was
+          // refined and its error logged once more)
+          const showsSome = e.ok || (e.left_out && e.shown &&
+            s.visible.some((v) => !(e.left_out as string[]).includes(v)))
+          if (run && run.mode === 'preview' && s.refine && !e.cancelled && showsSome && e.sharper &&
               run.tag?.version === s.graphVersion && run.quality) {
             const at = Math.max(QUALITIES.indexOf(run.quality), QUALITIES.indexOf(e.shown ?? run.quality))
             if (at < QUALITIES.indexOf(s.quality)) run.next = QUALITIES[at + 1]
@@ -1124,7 +1134,7 @@ export const useStore = create<State>((set, get) => ({
   createGroup: (name) => {
     const s = get()
     if (s.editing) return 'Finish editing the open group first'
-    if (!/^[A-Za-z_][\w-]*$/.test(name)) return 'A group name starts with a letter and has no spaces (e.g. noise_wave)'
+    if (!/^[A-Za-z_][\w-]*$/.test(name)) return 'A group name starts with a letter a-z and has only a-z, 0-9, - and _ (no spaces or å ä ö; e.g. noise_wave)'
     if (s.groups[name]) return `There is already a group called ${name}`
     const picked = s.nodes.filter((n) => n.selected && n.type === 'engine')
     if (!picked.length) return 'Select the nodes to group first'
@@ -1316,7 +1326,7 @@ export const useStore = create<State>((set, get) => ({
   addGroupPort: (side, name, type) => {
     const s = get()
     if (!s.editing) return 'No group is open'
-    if (!/^[A-Za-z_][\w-]*$/.test(name)) return 'A name starts with a letter and has no spaces'
+    if (!/^[A-Za-z_][\w-]*$/.test(name)) return 'A name starts with a letter a-z and has only a-z, 0-9, - and _ (no spaces or å ä ö)'
     const def = s.groups[s.editing.name]
     const list = side === 'in' ? def.inputs : def.outputs
     if (list.some((p) => p.name === name) || (side === 'in' && def.nodes[name])) return `${name} is already used`
@@ -1468,7 +1478,7 @@ export const useStore = create<State>((set, get) => ({
     const s = get()
     next = next.trim()
     if (next === id) return null
-    if (!/^[A-Za-z_][\w-]*$/.test(next)) return 'A name starts with a letter and has only letters, digits, - and _'
+    if (!/^[A-Za-z_][\w-]*$/.test(next)) return 'A name starts with a letter a-z and has only a-z, 0-9, - and _ (no spaces or å ä ö)'
     if (s.nodes.some((n) => n.id === next) || (s.editing && s.editing.outer.nodes.some((n) => n.id === next))) {
       return `There is already a node called ${next}`
     }
@@ -1747,6 +1757,7 @@ export const useStore = create<State>((set, get) => ({
  *  whose pointer rests for a moment (App.useRefine). */
 export function startValueDrag() {
   if (useStore.getState().valueDrag) return
+  valueDragStarted = Date.now()
   useStore.setState({ valueDrag: true })
   const end = () => {
     window.removeEventListener('pointerup', end, true)

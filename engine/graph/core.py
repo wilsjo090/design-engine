@@ -555,7 +555,10 @@ class Graph:
             passing = bypass_input(spec) if spec.get("bypass") else None
             for port in ntype.inputs:
                 if port.name not in inputs and port.default is REQUIRED and not port.optional and not passing:
-                    problems.append((node_id, f"{port.label} is not connected (a required input)"))
+                    # (a number input has a field on the card: "not connected" read as if a wire were the only way)
+                    problems.append((node_id, f"{port.label} is empty: type a number or connect a wire"
+                                     if port.type in ("number", "int", "scalar") else
+                                     f"{port.label} is not connected (a required input)"))
         try:
             self.order(list(self.nodes) if node_ids is None else node_ids)
         except GraphError as err:

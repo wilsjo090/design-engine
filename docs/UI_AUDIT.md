@@ -132,3 +132,51 @@ The question: what else would make the editor easier or faster to use? Done firs
   (the legend's hover text only says so).
 - Transforms of implicit bodies: a move is a shifted grid (exact in blocks), but a turn needs points off
   the axis-aligned grid; for now transforms act on CAD bodies.
+
+## Editing values, nodes and wires (2026-12-18)
+
+The question: does everything work as expected when values change, and when nodes and wires are edited? Tried in
+the test editor on the wave sample part (a 16-node recipe), as a user would, 33 checks:
+
+- **Values**: typing into a card's field (it takes the value as you type; one undo step per field within 0.8 s), Enter,
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y (inside a field Ctrl+Z undoes the typing there, outside it the last graph edit), "abc"
+  (put back on leaving the field), a voxel size of 0 (a clear error on the card, gone with Undo), arrow keys five times
+  quickly (one step, the last value wins), a card's slider, the 3D view's Sliders panel (the card's field follows),
+  a dropdown, the x / y / z buttons, the quick-edit box (commits on Enter), a change while a slow Final run was going
+  (it stopped within 0.5 s and the last value was shown).
+- **Nodes**: adding from the library, Bypass (menu and B), Delete and reconnect, Delete, Duplicate (Ctrl+D, inputs
+  kept), copy and paste (at the mouse), rename (and names refused: taken, spaces, dots, empty), Group (Ctrl+G), editing
+  inside the group (the preview follows), closing it (Esc) and undoing back through it, Collapse (H), Reset to
+  defaults, Save and reading the file back (the same recipe).
+- **Wires**: dragging one, a wire of the wrong type or one making a loop (refused), a second wire into a wired input
+  (it replaces the first), picking a wire up by its input's dot and moving it or dropping it on the canvas (removed,
+  with a line in the log), a new wire from an empty input or an output dropped on the canvas (the palette, the new
+  node wired in), Insert node on a wire, selecting a wire and Delete.
+
+Fixed (all checked again in the test editor):
+
+1. **A slider drag was several undo steps** when the pointer rested for more than 0.8 s during it (cards' sliders and
+   scrubbed labels, the Sliders panel, the slice slider). A drag is now one step from press to release
+   (`store.remember`, `valueDragStarted`).
+2. **"A is not connected (a required input)"** on a new Add, whose A has a field to type in: number inputs now say "A is
+   empty: type a number or connect a wire" (`Graph.problems`); bodies, meshes and the like still say "not connected".
+3. **A refused wire said nothing**: dropped on an input it does not fit, or one that would make a loop, it snapped back.
+   The log now says why: "Not connected: mesh gives a mesh, but Path of export takes a file path or text", "... the wire
+   would make a loop (x already feeds y)" (`NodeEditor.refusal`; also for a wire picked up and dropped on such an input).
+4. **A wire picked up by its input's dot and dropped on empty canvas also opened the node palette.** Pressing the dot
+   started two drags: the picked-up wire and, from React Flow's mousedown, a new wire from that input, whose end opened
+   the palette. The dot's mousedown is now stopped too (`EngineNode`, `onMouseDownCapture`).
+5. **Names with å, ä or ö were refused with "only letters, digits..."**: the messages now say a-z, 0-9, - and _ (names
+   are still ASCII, as the engine's selection names are).
+6. **The "Editing group" banner covered the graph's View button** on a narrow graph: it and the selection bar are now
+   centred between the graph's buttons and wrap.
+7. **Closing a group framed the whole recipe**, so the place you were working at was lost: it now goes back to the view
+   it was opened from (unless another recipe was opened meanwhile).
+8. **Insert node put the new card on top of its neighbours** (between two cards a column apart it covered both): it goes
+   below the wire where it covers nothing (`clearSpot`).
+9. **A preview whose shown body failed was refined anyway** (the engine counts the views it was asked for, also those of
+   nodes it left out), so a cut chain's error ran and was logged again at Medium: no refining when nothing visible came
+   through.
+
+Not changed: Undo back to the saved state still marks the recipe unsaved. Not tested: Ctrl+click to add a node to the
+selection (the test tool sends no real Ctrl key; the selection was set another way).

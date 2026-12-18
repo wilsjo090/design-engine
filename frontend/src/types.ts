@@ -331,6 +331,10 @@ export interface Marker {
   load?: string
   centre?: [number, number, number]
   arrow?: [number, number, number] | null
+  /** supports that let their faces turn (Fixed Faces' Hold): which, about what point (`centre`) and a hinge's
+   *  axis or a link's line */
+  hold?: 'ball joint' | 'hinge' | 'link'
+  axis?: [number, number, number] | null
   /** the CAD face and body number under each point */
   faces?: number[]
   bodies?: number[]

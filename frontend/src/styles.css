@@ -434,10 +434,13 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
 .add-port { padding: 1px 8px; font-size: 12px; background: none; border-style: dashed; color: var(--muted); }
 .add-port-form { display: flex; gap: 4px; width: 100%; }
 .add-port-form .value-input { min-width: 0; }
-.group-banner, .selection-bar { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 6;
+/* (centred between the graph's Find / Tidy / View on the left and its ? on the right: centred on the pane, the group
+   banner covered View on a narrow graph) */
+.group-banner, .selection-bar { position: absolute; top: 10px; left: 150px; right: 48px; margin: 0 auto; width: fit-content; z-index: 6;
   display: flex; align-items: center; gap: 8px; padding: 5px 8px 5px 12px; border-radius: 6px; font-size: 12px;
   background: rgba(33, 35, 39, 0.95); border: 1px solid var(--border); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4); white-space: nowrap; }
-.group-banner { border-color: #d4a5ff; }
+.group-banner { border-color: #d4a5ff; white-space: normal; }
+.group-banner button { flex-shrink: 0; }
 .group-banner b { color: #d4a5ff; }
 .selection-bar span { color: var(--muted); }
 

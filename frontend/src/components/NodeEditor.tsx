@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Background, BackgroundVariant, Controls, MiniMap, ReactFlow, useReactFlow, useStoreApi,
   type Connection, type Edge, type FinalConnectionState, type IsValidConnection, type Node, type NodeChange,
+  type Viewport,
 } from '@xyflow/react'
 import { useShallow } from 'zustand/react/shallow'
 import { api } from '../api'
-import { isClip, isFieldNode, unselectFrames, useStore, type Clip } from '../store'
+import { clearSpot, isClip, isFieldNode, unselectFrames, useStore, type Clip } from '../store'
 import { GROUP_IN_ID, GROUP_OUT_ID, outputType } from '../graphConvert'
 import {
   FRAME_COLORS, contents, foldedEdges, frameNodes, hiddenBy, isFrameId, type Frames,
@@ -240,6 +241,36 @@ function portType(nodeId: string, handle: string | null | undefined, side: 'sour
   return spec?.inputs.find((p) => p.name === handle)?.type
 }
 
+/** Why a wire dropped from one port onto another was refused (null: it was not, or the drop was between two
+ *  inputs or two outputs, which says nothing). The wire used to snap back without a word. */
+function refusal(from: { nodeId: string; id?: string | null; type: string }, to: { nodeId: string; id?: string | null; type: string }) {
+  if (from.type === to.type) return null
+  const [src, dst] = from.type === 'source' ? [from, to] : [to, from]
+  const s = useStore.getState()
+  const label = s.specs[s.nodes.find((n) => n.id === dst.nodeId)?.data.typeId ?? '']?.inputs
+    .find((p) => p.name === dst.id)?.label ?? dst.id
+  if (src.nodeId === dst.nodeId) return `Not connected: a node cannot feed its own input (${label})`
+  const out = portType(src.nodeId, src.id, 'source')
+  const inp = portType(dst.nodeId, dst.id, 'target')
+  if (out && inp && !(s.catalog?.compatibility[inp] ?? [inp]).includes(out)) {
+    const takes = (s.catalog?.compatibility[inp] ?? [inp]).map(kind)
+    const list = takes.length > 1 ? `${takes.slice(0, -1).join(', ')} or ${takes[takes.length - 1]}` : takes[0]
+    return `Not connected: ${src.nodeId} gives ${kind(out)}, but ${label} of ${dst.nodeId} takes ${list}`
+  }
+  if (createsCycle(s.edges, src.nodeId, dst.nodeId)) {
+    return `Not connected: the wire would make a loop (${dst.nodeId} already feeds ${src.nodeId})`
+  }
+  return null
+}
+
+/** A port type in words, for messages. */
+const KINDS: Record<string, string> = {
+  scalar: 'a field', implicit: 'an implicit body', number: 'a number', int: 'a whole number', cad: 'a CAD body',
+  mesh: 'a mesh', path: 'a file path', text: 'text', faces: 'faces', part: 'a part', material: 'a material',
+  conditions: 'supports and loads', frame: 'a frame',
+}
+const kind = (type: string) => KINDS[type] ?? type
+
 function groupSelection() {
   const s = useStore.getState()
   if (!s.nodes.some((n) => n.selected && n.type === 'engine')) return
@@ -406,11 +437,21 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     return flow.subscribe((s) => apply(s.transform[2]))
   }, [flow, simple])
 
-  // Frame the whole graph after a recipe loads (once React Flow has measured the nodes).
+  // Frame the whole graph after a recipe loads (once React Flow has measured the nodes), and a group's nodes when
+  // it opens; closing the group goes back to the view it was opened from (it framed the whole recipe, and the
+  // place you were working at was lost), unless another recipe was opened meanwhile (other path or nodes), which
+  // is framed. (Not by the nodes array itself: React Flow has measured the cards again by then, a new array.)
   const loadCount = useStore((s) => s.loadCount)
+  const outerView = useRef<{ view: Viewport; graph: string } | null>(null)
   useEffect(() => {
     if (!loadCount) return
-    const t = setTimeout(() => rf.fitView({ padding: 0.08, maxZoom: 1, duration: 200 }), 80)
+    const s = useStore.getState()
+    const graph = (nodes: { id: string }[]) => `${s.recipePath}|${nodes.map((n) => n.id).sort().join(',')}`
+    if (s.editing && !outerView.current) outerView.current = { view: rf.getViewport(), graph: graph(s.editing.outer.nodes) }
+    const back = !s.editing && outerView.current?.graph === graph(s.nodes) ? outerView.current.view : null
+    if (!s.editing) outerView.current = null
+    const t = setTimeout(() => (back ? rf.setViewport(back, { duration: 200 })
+      : rf.fitView({ padding: 0.08, maxZoom: 1, duration: 200 })), 80)
     return () => clearTimeout(t)
   }, [loadCount, rf])
 
@@ -568,6 +609,11 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
       if (isValidConnection(c)) useStore.getState().reconnectEdge(old.id, c)
       return
     }
+    if (to?.type === 'target') {   // an input that cannot take it: it stays where it was, and why
+      const why = refusal({ nodeId: old.source, id: old.sourceHandle, type: 'source' }, to)
+      if (why) useStore.getState().addLog(why, 'warning')
+      return
+    }
     const pt = 'changedTouches' in event ? event.changedTouches[0] : event
     const below = document.elementFromPoint(pt.clientX, pt.clientY)
     if (to || !below?.closest('.react-flow') || below.closest('.react-flow__node, .react-flow__panel, .react-flow__handle')) return
@@ -577,6 +623,11 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
 
   const onConnectEnd = useCallback((event: MouseEvent | TouchEvent, state: FinalConnectionState) => {
     if (reconnecting.current) return   // a picked-up wire (onReconnectEnd)
+    if (!state.isValid && state.fromHandle && state.toHandle) {   // dropped on a port that cannot take it: say why
+      const why = refusal(state.fromHandle, state.toHandle)
+      if (why) useStore.getState().addLog(why, 'warning')
+      return
+    }
     if (state.isValid || !state.fromHandle || state.toHandle) return
     const pt = 'changedTouches' in event ? event.changedTouches[0] : event
     const side = state.fromHandle.type
@@ -593,7 +644,9 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     if (!palette) return
     const s = useStore.getState()
     const position = rf.screenToFlowPosition({ x: palette.x, y: palette.y })
-    const id = s.addNode(typeId, palette.from?.side === 'target' || palette.insert ? { x: position.x - 130, y: position.y - 20 } : position)
+    // (on a wire: below it where the new card covers neither end, which may be a column apart)
+    const id = s.addNode(typeId, palette.insert ? clearSpot({ x: position.x - 130, y: position.y - 20 }, s.nodes)
+      : palette.from?.side === 'target' ? { x: position.x - 130, y: position.y - 20 } : position)
     const spec = useStore.getState().specs[typeId]
     const compat = s.catalog?.compatibility ?? {}
     if (palette.insert && spec) {

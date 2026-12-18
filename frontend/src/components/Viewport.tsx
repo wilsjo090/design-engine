@@ -1017,6 +1017,7 @@ function spreadOut(points: [number, number, number][], gap: number) {
 }
 
 const HIT_GEOMETRY = new THREE.SphereGeometry(1, 8, 6)
+const JOINT_GEOMETRY = new THREE.SphereGeometry(1, 12, 8)
 const HIT_MATERIAL = new THREE.MeshBasicMaterial({ visible: false })  // not drawn, but raycast
 
 /** Arrows for the loads (tip on the face when pushing, tail when pulling; shorter where the load
@@ -1059,6 +1060,25 @@ function MarkerArrows({ markers, size, colors, faded }: {
           hit.userData.menu = { marker: { node, index, point: i } }
           hits.push(hit)
         }
+        if (m.kind === 'fixed' && m.hold && m.centre) {
+          // a joint: a ball where its faces turn about, a hinge's axis through it, a link's line as a double arrow
+          const centre = new THREE.Vector3(...m.centre)
+          const ball = new THREE.Mesh(JOINT_GEOMETRY, new THREE.MeshBasicMaterial({ color: FIXED_COLOR, wireframe: true }))
+          ball.position.copy(centre)
+          ball.scale.setScalar(len * 0.3)
+          g.add(ball)
+          if (m.axis) {
+            const axis = new THREE.Vector3(...m.axis).normalize()
+            for (const sign of [1, -1]) {
+              const d = axis.clone().multiplyScalar(sign)
+              const arrow = m.hold === 'link'
+                ? new THREE.ArrowHelper(d, centre, len * 0.7, FIXED_COLOR, len * 0.2, len * 0.12)
+                : new THREE.ArrowHelper(d, centre, len * 0.6, FIXED_COLOR, 0.0001, 0.0001)
+              g.add(arrow)
+              if (faded.has(node)) faint.push(arrow)
+            }
+          }
+        }
       }
     }
     // drawn over the part: supports and loads often sit inside holes (bolt holes, a pin hole)
@@ -1074,7 +1094,10 @@ function MarkerArrows({ markers, size, colors, faded }: {
     if (hits.length) g.add(...hits)
     return g
   }, [markers, size, colors, faded])
-  useEffect(() => () => group.children.forEach((c) => { if (c instanceof THREE.ArrowHelper) c.dispose() }), [group])
+  useEffect(() => () => group.children.forEach((c) => {
+    if (c instanceof THREE.ArrowHelper) c.dispose()
+    else if (c instanceof THREE.Mesh && c.geometry === JOINT_GEOMETRY) (c.material as THREE.Material).dispose()
+  }), [group])
   return <primitive object={group} />
 }
 

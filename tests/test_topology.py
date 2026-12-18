@@ -452,6 +452,69 @@ def test_the_node_optimizes_only_on_request_and_previews_read_the_result(box_ste
     assert targets == ["topo"]
 
 
+def test_shape_optimization_runs_on_optimize_and_previews_read_it_back(box_step, box, monkeypatch):
+    # the finished part's surface moved to its stress (`fea.shape`): on Optimize only, after the optimization, and
+    # saved; a preview shows the best round saved (the same body after a restart); Optimize is not finished while
+    # rounds are left, and raising Rounds goes on from where it stopped
+    from engine.fea import model
+    from engine.graph import Evaluator, nodes_fea
+    from engine.server import build_run_graph
+    monkeypatch.setitem(model.DETAIL, "draft", (3000, 400_000))  # 1 mm elements: a quick test
+    link = lambda ref: {"link": ref}
+    recipe = {"version": 1, "nodes": {
+        "import": {"type": "input.import_step", "inputs": {"path": box_step}},
+        "body": {"type": "input.pick_body", "inputs": {"bodies": link("import.bodies")}},
+        "pla": {"type": "sim.material", "inputs": {"preset": "PLA"}},
+        "fixed": {"type": "sim.fixed", "inputs": {"cad": link("body.body"), "faces": str(_face_id(box, 0, 0.0))}},
+        "load": {"type": "sim.load", "inputs": {"cad": link("body.body"), "faces": str(_face_id(box, 0, 30.0)),
+                                                "amount": 50.0, "direction": "-Z", "add_to": link("fixed.conditions")}},
+        "topo": {"type": "sim.topology", "inputs": {"space": link("body.body"), "material": link("pla.material"),
+                                                    "conditions": link("load.conditions"), "skin": 1.0,
+                                                    "shape_opt": "strengthen", "safety": 3.0, "shape_rounds": 2}},
+    }}
+    inputs = recipe["nodes"]["topo"]["inputs"]
+
+    def run(mode, stamp, optimize=None):
+        graph, _, _, _ = build_run_graph(recipe, mode, "draft", ["topo"], optimize, stamp)
+        events = []
+        out = Evaluator(graph, workers=1, log=None, on_event=events.append).run(["topo"])["topo"]
+        rounds = [e["text"] for e in events if e["type"] == "message" and "Shape optimization, round" in e["text"]]
+        return events, out, rounds
+
+    # (a preview never fits: the box may be optimized already, by the test before, with the same settings)
+    events, out, rounds = run("preview", 0)
+    assert not rounds and not any(e["type"] == "finished" for e in events)
+    assert out["body"].note.startswith("not optimized") or "press Optimize to fit" in out["body"].note
+    events, out, rounds = run("optimize", 0, optimize="topo")
+    assert [r.split(":")[0] for r in rounds] == [f"Shape optimization, round {k}" for k in range(3)]
+    note = out["body"].note
+    assert "shape optimization (2 rounds): safety factor" in note and out["body"].finished   # (nothing left to do)
+    sf = [float(r.split("safety factor ")[1].split(",")[0]) for r in rounds]
+    assert sf[-1] > sf[0]   # (its peak is far over the 3 asked: it grows)
+    fitted = out["body"]
+    # read back by a preview, as after a restart: the same body, no rounds, nothing left for Optimize
+    nodes_fea._TOPO_RESULTS.clear()
+    nodes_fea._FITTED.clear()
+    events, out, rounds = run("preview", 1)
+    assert out["body"].key == fitted.key and not rounds and out["body"].note == note
+    assert any(e["type"] == "finished" for e in events)
+    # one more round: Optimize has something to do, and goes on with round 3
+    inputs["shape_rounds"] = 3
+    events, out, rounds = run("preview", 1)
+    assert not any(e["type"] == "finished" for e in events) and "stopped at round 2 of 3" in out["body"].note
+    events, out, rounds = run("optimize", 1, optimize="topo")
+    assert [r.split(":")[0] for r in rounds] == ["Shape optimization, round 3"]
+    assert "shape optimization (3 rounds)" in out["body"].note and out["body"].finished
+    # a setting of the result changed: the shape as optimized, and Optimize to fit it again
+    inputs["fillet"] = 1.0
+    events, out, rounds = run("preview", 2)
+    assert "press Optimize to fit" in out["body"].note and not out["body"].finished and not rounds
+    assert not any(e["type"] == "finished" for e in events)
+    inputs["shape_opt"] = "off"
+    events, out, rounds = run("preview", 2)
+    assert "hape optimization" not in out["body"].note and any(e["type"] == "finished" for e in events)
+
+
 def test_the_shape_says_which_loads_it_leaves_in_the_air(box):
     # a 30 x 10 x 10 box held at x = 0. Arrows hung in the air on a real bracket, with no word on the card
     ids = box.face_attributes["cad_face"]
@@ -480,6 +543,70 @@ def test_the_shape_says_which_loads_it_leaves_in_the_air(box):
     most = whole.copy()
     most[29, 0:1] = 0.0
     assert meshed(most, held, far) == []
+
+
+def test_the_shape_says_which_support_stands_apart(box):
+    # a suspension upright's tie-rod eye came out floating beside the part: the clamped ball joints held it alone
+    ids = box.face_attributes["cad_face"]
+    root = Condition("fixed", box.triangles[ids == _face_id(box, 0, 0.0)], label="root")
+    eye = Condition("fixed", box.triangles[ids == _face_id(box, 0, 30.0)], label="eye")
+    patch = np.array([[[2, 0, 10], [8, 0, 10], [8, 10, 10]], [[2, 0, 10], [8, 10, 10], [2, 10, 10]]], dtype=float)
+    load = Condition("load", patch, amount=50.0, direction="-Z", label="top")
+    phi = np.ones((30, 10, 10), dtype=np.float32)
+    loose = lambda d: T.density_mesh(d, phi, np.zeros(3), 1.0, blur=0.0, conditions=(root, eye, load)).metadata["loose"]
+    assert loose(np.ones_like(phi)) == []
+    apart = np.ones_like(phi)
+    apart[15:24] = 0.0
+    assert loose(apart) == ["eye"]
+
+
+def test_members_lying_along_a_face_stay_round_inside_it():
+    # a strut bowed up to the top face, touching it with its side for a short way (a kiss), the same strut running
+    # flush along the face for its whole length, a plate on that face and a post running into the front face: only
+    # the kiss is emptied (the extension past the design space carried it out and the crop left a D-shaped flat on
+    # its crest: a suspension upright's steering arm, a clevis's legs)
+    region = np.ones((80, 60, 30), dtype=bool)
+    rho = np.zeros(region.shape, dtype=np.float32)
+    x, y, z = np.meshgrid(np.arange(80), np.arange(60), np.arange(30), indexing="ij")
+    axis = 26.5 - 0.04 * (x - 22) ** 2                         # its top (radius 3) at z 29.5 at x = 22
+    rho[((y - 8) ** 2 + (z - axis) ** 2 <= 9) & (x >= 2) & (x <= 42)] = 1.0
+    rho[((y - 20) ** 2 + (z - 27) ** 2 <= 9) & (x >= 2) & (x <= 42)] = 1.0     # flush all along
+    rho[50:66, 30:52, 26:30] = 1.0                             # a plate 4 thick on the top face
+    rho[0:20][:, (y[0] - 45) ** 2 + (z[0] - 8) ** 2 <= 9] = 1.0   # a post along x into the face x = 0
+    fade, members = T._lying_along(rho, region)
+    assert members == 1
+    assert fade[20:25, 7:10, 29].min() == 1.0 and fade[20:25, 7:10, 28].max() == 0.0   # the top layer only
+    assert fade[:, 15:, :].max() == 0.0 and fade[0:5, :, :].max() == 0.0
+    # by the CAD body's depth (elements): emptied within half an element of the face, not from 1.5 in
+    depth = (29.5 - np.arange(30))[None, None, :] * np.ones(region.shape)
+    fade, _ = T._lying_along(rho, region, depth)
+    assert fade[22, 8, 29] == 1.0 and fade[22, 8, 28] == 0.0
+    # Walls' strips and an extrusion's members keep their flat faces: not looked for with Avoid or Extrude along
+    assert T.density_field(rho, region.astype(np.float32), np.zeros(3), 1.0, blur=1.0,
+                           axis=0).metadata["along"] == 0
+    assert T.density_field(rho, region.astype(np.float32), np.zeros(3), 1.0, blur=1.0).metadata["along"] == 1
+
+
+def test_a_member_bending_round_a_knee_touches_each_face_for_a_short_way():
+    # a strut coming down beside a wall and bending round the concave corner at its foot onto the floor, touching
+    # each for under a thickness: joined round the corner the contact is 1.9 thicknesses long, which a flush strip
+    # is too (a clevis's legs by their knee were taken for flush strips with new load cases), so the length is
+    # measured on the contact's main face
+    from scipy import spatial
+    x, y, z = np.meshgrid(np.arange(80), np.arange(30), np.arange(50), indexing="ij")
+    region = (x <= 40) | (z <= 29)                       # the wall x = 40.5 above the floor z = 29.5
+    up = np.stack([37.5 - 0.06 * (np.linspace(30, 49, 200) - 30), np.full(200, 15.0), np.linspace(30, 49, 200)], 1)
+    along = np.linspace(40, 78, 300)
+    down = np.stack([along, np.full(300, 15.0), 26.5 - 0.06 * (along - 40)], 1)
+    t = np.linspace(0, 1, 50)[:, None]
+    line = np.concatenate([up[::-1], up[0] * (1 - t) + down[0] * t, down])
+    d, _ = spatial.cKDTree(line).query(np.stack([x, y, z], -1).reshape(-1, 3).astype(float))
+    rho = ((d.reshape(x.shape) <= 3.0) & region).astype(np.float32)
+    depth = (ndimage.distance_transform_edt(region) - 0.5).astype(np.float32)
+    for given in (None, depth):                          # normals from the CAD body's depth, or the elements alone
+        fade, members = T._lying_along(rho, region, given)
+        assert members == 1
+        assert fade[36:44, 13:18, 28:33].max() == 1.0 and fade[:, :, 45:].max() == 0.0 and fade[70:].max() == 0.0
 
 
 def test_ball_bar_and_box_are_exact_distances():
