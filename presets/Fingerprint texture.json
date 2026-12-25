@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Even lines that turn in loops and whorls. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it. Every Seed gives another one.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "fingerprint",
+        "spacing": 3.0,
+        "height": 0.8
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

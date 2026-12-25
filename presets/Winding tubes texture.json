@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Tubes that wind at random; Seed gives another way. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "arcs",
+        "spacing": 9.0,
+        "height": 2.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

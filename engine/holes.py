@@ -212,12 +212,14 @@ class Holes:
 def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD", angle=0.0,
           offset=(0.0, 0.0), margin=2.0, depth=0.0, size_scale=1.0, height=0.0, rotation=None, check=None,
           surface=False, randomness=0.0, seed=0, min_size=0.0, morph_to=None, morph=0.0, alternate="none",
-          tilt=0.0, join="tangent", moved=0.0):
+          tilt=0.0, join="tangent", moved=0.0, cell=None, basis=None, fit=None,
+          title=None, tapering=False):
     """The holes of a pattern on CAD faces `chosen` (face numbers) of a tessellated body.
     moved: how far an Offset Faces moved those faces out (negative: in), mm, a number or a field
     read at each centre: holes start from the moved surface (`_depths`).
     join: "tangent" = faces joined smoothly share one pattern, unfolded flat; "no" = one per face.
     min_size: shapes narrower than this after Size scale (mm, inner width) are left out.
+    tapering: domed or pointed studs, which may meet at their feet (no warning for a narrow gap).
     morph_to: a second shape each hole blends into by `morph` (0..1, a number or a field read at its
     centre). randomness may be a field too (read where each centre would be without it).
     alternate: every other cell (or row) turned (pattern2d.ALTERNATE). tilt: degrees every hole's
@@ -228,7 +230,14 @@ def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD
     rotation: None (the shape's own) or a field of degrees added per shape. surface: the shapes of
     a Surface Pattern (no depth or height: see `relief`). randomness 0..1 moves every centre by
     up to that share of half a step (seed: another set); shape "voronoi" makes every centre's own
-    cell of the layout, moved in by half the web (shape.size), its outline."""
+    cell of the layout, moved in by half the web (shape.size), its outline.
+    cell, basis: instead of a layout and Spacing, what repeats, (width, height) in mm, and the shapes in it,
+    [(x, y, turn in degrees)] with x and y as shares of the cell (engine/relief.py: patterns of several
+    shapes, and two that line up). fit: the shapes of a cell that decide where on the face the pattern
+    starts, as many of them whole as can be (None: it starts where a Relief Pattern's design does). title: the
+    node's name in the log."""
+    if cell is not None:
+        layout, alternate, spacing = "grid", "none", min(cell)
     if layout not in P2.LAYOUTS:
         raise HoleError(f"layout must be one of {', '.join(P2.LAYOUTS)}")
     if alternate not in P2.ALTERNATE:
@@ -248,7 +257,7 @@ def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD
     surfaces = np.asarray(mesh.metadata.get("cad_surfaces", np.zeros((0, 3))))
     V = np.asarray(mesh.vertices, dtype=np.float64)
     Fc = np.asarray(mesh.faces, dtype=np.int64)
-    holes = Holes(shape, mesh.bounds, "Surface Pattern" if surface else "Hole Pattern")
+    holes = Holes(shape, mesh.bounds, title or ("Surface Pattern" if surface else "Hole Pattern"))
     chosen = sorted(int(f) for f in chosen)
     if not chosen:
         holes.note("no faces chosen")
@@ -257,7 +266,7 @@ def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD
     pockets = not surface and not raised and (isinstance(depth, Field) or depth > 0)
     what = "shapes" if surface else "raised shapes" if raised else "pockets" if pockets else "holes"
     standing = surface or raised   # shapes, not holes: gaps between them rather than webs
-    sx, sy = P2.steps(shape, spacing, layout, alternate)
+    sx, sy = P2.steps(shape, spacing, layout, alternate) if cell is None else (float(c) for c in cell)
     if morph_to is not None:  # room for both shapes
         sx, sy = (max(a, b) for a, b in zip((sx, sy), P2.steps(morph_to, spacing, layout, alternate)))
     shapes = [shape] + ([morph_to] if morph_to is not None else [])
@@ -272,6 +281,8 @@ def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD
     if not isinstance(randomness, Field):
         randomness = min(max(float(randomness), 0.0), 1.0)
     axis = None if align == "as in CAD" else np.eye(3)[ALIGN.index(align) - 1]
+    trials = (0.0,) if cell is not None and fit is None else \
+        _trials(shape, margin, size_scale, rotation, tilt, morph_to, morph, layout, sx, sy, inset, randomness)
 
     parts = []
     for face, tri, corner_uv, period, name, flat in _frames(holes, V, Fc, ids, uv, surfaces, chosen, join, check):
@@ -279,9 +290,8 @@ def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD
             check()
         part = _face_holes(holes, face, V, Fc[tri], corner_uv, period, layout, sx, sy,
                            axis, angle, offset, randomness, seed, inset, check, alternate,
-                           cell_shape.kind if cells else None, name=name, flat=flat,
-                           clear=margin + max(k.size for k in shapes) / 2,
-                           anchor=_largest_face(V, Fc, ids, tri) if flat else None)
+                           cell_shape.kind if cells else None, name=name, flat=flat, trials=trials, fit=fit,
+                           anchor=_largest_face(V, Fc, ids, tri) if flat else None, basis=basis)
         if part is not None:
             parts.append(part)
     if not parts:
@@ -397,7 +407,7 @@ def place(mesh, chosen, shape, layout="staggered", spacing=6.0, align="as in CAD
     if holes.smallest_web is not None and n > 1:
         # advice, not a failure (a knurl's ridges meet on purpose; shipped presets logged red errors on
         # their own defaults, and 0.80 mm counted as under 0.8)
-        level = "warning" if holes.smallest_web < MIN_WEB - 1e-6 else "info"
+        level = "warning" if holes.smallest_web < MIN_WEB - 1e-6 and not tapering else "info"
         gap = "narrowest gap between shapes" if standing else "thinnest web between holes"
         holes.note(f"{gap} {holes.smallest_web:.2f} mm"
                    + (f" (under {MIN_WEB:g} mm: {'hard to print' if standing else 'fragile'})"
@@ -503,54 +513,153 @@ def _largest_face(V, F, ids, tri):
     return inverse == int(np.argmax(np.bincount(inverse, weights=area)))
 
 
-START_PIXELS = 16        # per step: how finely `_start` draws the face to count the points that fit
+START_PIXELS = 16        # per step: how finely `_start` draws the face to tell which points lie on it
 START_TRIANGLES = 150_000
 
 
-def _start(X, Y, box, layout, sx, sy, clear, wrap):
+class _Trial:
+    """What stands on every point of a layout, laid out flat, for `_start` to count: the points where all of
+    `shapes` keep `margin` from the border, by the check that drops them later (`_near_border`). scale and tilt:
+    as `place`'s, plain numbers; morph: (the second shape, its share); cell: a Voronoi cell's outline.
+    trim: (share, slack), for shapes that also stay when they fit at that share of their size, slack mm
+    farther in (Pattern on Faces trims its copies at an edge)."""
+
+    def __init__(self, shapes, margin, scale=1.0, tilt=0.0, morph=None, cell=None, trim=None):
+        self.shapes, self.margin, self.morph, self.cell, self.trim = shapes, float(margin), morph, cell, trim
+        self.scale, self.tilt = float(scale), math.radians(float(tilt))
+        self.spacing = _border_spacing(min(self.margin, min(k.size for k in shapes)))
+
+    def whole(self, x, y, turn, border, tree):
+        """Which of the points (x, y, seen from outside; each turned by `turn`) keep clear of the border."""
+        n, c, s = len(x), math.cos(self.tilt), math.sin(self.tilt)
+        keep = np.ones(n, dtype=bool)
+        for shape in self.shapes:
+            flat = Holes(shape, np.zeros((2, 3)))
+            flat.centre = np.column_stack([x, y, np.zeros(n)])
+            flat.t1, flat.t2, flat.normal = (np.tile(v, (n, 1)) for v in ((c, 0.0, -s), (0.0, 1.0, 0.0), (s, 0.0, c)))
+            flat.turn, flat.scale = turn, np.full(n, self.scale)
+            if self.cell is not None:
+                flat.cells = np.broadcast_to(self.cell, (n, *self.cell.shape))
+            if self.morph is not None:
+                flat.shape_b, flat.morph = self.morph[0], np.full(n, self.morph[1])
+            fits = ~_near_border(flat, border, self.margin, tree)
+            if self.trim is not None:
+                flat.scale = flat.scale * self.trim[0]
+                fits |= ~_near_border(flat, border, self.margin + self.trim[1], tree)
+            keep &= fits
+        return keep
+
+
+def _trials(shape, margin, size_scale, rotation, tilt, morph_to, morph, layout, sx, sy, inset, randomness):
+    """What `_start` counts for a pattern's shapes: their outlines as they will be cut, and if none fits anywhere
+    (or a field makes them smaller) the points a circle inside them fits round. Until 2026-12-25 only those: 12 mm
+    slots then stood in two rows that fitted by their width and not by their length, and all were left out."""
+    shapes = [shape] + ([morph_to] if morph_to is not None else [])
+    circle = margin + max(k.size for k in shapes) / 2
+    random = isinstance(randomness, Field) or randomness > 0
+    if any(k.kind == "delaunay" for k in shapes) or (inset is not None and random):
+        return [circle]    # triangles do not stand on the layout's points, random cells are all different
+    scale = 1.0 if isinstance(size_scale, Field) or size_scale <= 0 else size_scale
+    cell = blend = None
+    if inset is not None:   # Voronoi: every cell the same
+        x, y, *_ = P2.lattice(layout, sx, sy, (-3 * sx, -3 * sy, 3 * sx, 3 * sy))
+        cell = P2.voronoi_cells(x, y, inset, 2 * max(sx, sy))[int(np.argmin(np.hypot(x, y)))]
+        if np.isnan(cell).any():
+            return [circle]
+    if morph_to is not None and not isinstance(morph, Field):   # (a field: a blend of two that fit fits)
+        shapes, blend = [shape], (morph_to, min(max(float(morph), 0.0), 1.0))
+    if isinstance(rotation, Field) and inset is None:           # may point any way
+        shapes, blend = [P2.Shape("round", 2 * max(k.circumradius() for k in [shape, morph_to] if k is not None))], None
+    return [_Trial(shapes, margin, scale, tilt, blend, cell), circle]
+
+
+def _sheet_border(sheet, corners, spacing):
+    """Points along the border of a face laid flat: the edges only one of its triangles has (sheet (k, 3, 2) mm,
+    corners (k, 3) vertex numbers: a closed face's seam is no border)."""
+    sides = [[0, 1], [1, 2], [2, 0]]
+    edges, ends = np.sort(corners[:, sides].reshape(-1, 2), axis=1), sheet[:, sides].reshape(-1, 2, 2)
+    _, first, count = np.unique(edges, axis=0, return_index=True, return_counts=True)
+    first = first[(count == 1) & (edges[first, 0] != edges[first, 1])]
+    ends = ends[first][np.isfinite(ends[first]).all(axis=(1, 2))]
+    return sample_segments(np.concatenate([ends, np.zeros((*ends.shape[:2], 1))], axis=2), spacing)
+
+
+def _start(sheet, corners, good, box, layout, sx, sy, trials, wrap, hand=1.0, alternate="none", fit=None,
+           randomness=0.0, seed=0):
     """Where a grid or staggered lattice starts so that it sits in the middle of the face: (x, y) of one
     of its points, in the pattern's frame. Along each direction a point in the middle of the face's box
-    or the middle between two, whichever lets the most points lie at least `clear` inside the face
-    (counted on a drawing of the face's triangles, X and Y (k, 3): a turned pattern on a plate, or a face
-    with a hole in its middle, cannot be told from the box alone). Not along a direction the face closes
-    around in (`wrap`): its cells are fitted there, and the halves of a split cylinder must meet."""
+    or the middle between two, whichever leaves the most shapes whole: `trials` says what counts, a _Trial or
+    how far inside the face a point must lie, mm; the first of them that fits anywhere decides. They are counted
+    on the face itself, laid flat (sheet (k, 3, 2) mm, corners (k, 3) its vertex numbers, good: its usable
+    triangles; hand -1: seen from inside): a turned pattern on a plate, or a face with a hole in its middle,
+    cannot be told from the box alone. Not along a direction the face closes around in (`wrap`): its cells are fitted there, and the halves
+    of a split cylinder must meet. fit: the shapes of a cell to count, (n, 3): mm from its corner and their
+    turn in radians, seen from outside (None: one, on the corner)."""
     from PIL import Image, ImageDraw
     from scipy import ndimage
     choices = [[0.0] if wrap[k] else [(box[k] + box[k + 2]) / 2, (box[k] + box[k + 2]) / 2 + step / 2]
                for k, step in ((0, sx), (1, sy))]
     starts = [(a, b) for a in choices[0] for b in choices[1]]
-    if len(starts) == 1 or len(X) > START_TRIANGLES:
+    if len(starts) == 1 or np.count_nonzero(good) > START_TRIANGLES:
         return starts[0]
     scale = min(START_PIXELS / min(sx, sy), 2000.0 / max(box[2] - box[0], box[3] - box[1], 1e-9))
     pad = 2
     size = (int((box[2] - box[0]) * scale) + 2 * pad + 1, int((box[3] - box[1]) * scale) + 2 * pad + 1)
     image = Image.new("1", size, 0)
     draw = ImageDraw.Draw(image)
-    px, py = (X - box[0]) * scale + pad, (Y - box[1]) * scale + pad
-    for k in range(len(X)):
-        draw.polygon([(px[k, 0], py[k, 0]), (px[k, 1], py[k, 1]), (px[k, 2], py[k, 2])], fill=1, outline=1)
-    inside = ndimage.distance_transform_edt(np.asarray(image, dtype=bool)) / scale >= max(clear, 1.0 / scale)
-    best, most = starts[0], -1
+    for corner in ((sheet[good] - box[:2]) * scale + pad).tolist():
+        draw.polygon([tuple(p) for p in corner], fill=1, outline=1)
+    inside = ndimage.distance_transform_edt(np.asarray(image, dtype=bool)) / scale
+    points, depths = [], []
     for start in starts:
-        x, y, *_ = P2.lattice(layout, sx, sy, box, origin=start, wrap=tuple(wrap))
+        x, y, _, i, j = P2.lattice(layout, sx, sy, box, origin=start, randomness=randomness, seed=seed, wrap=tuple(wrap))
+        turn = hand * _alternated(alternate, i, j)
+        if fit is not None:
+            x, y = (x[:, None] + fit[None, :, 0]).ravel(), (y[:, None] + fit[None, :, 1]).ravel()
+            turn = np.tile(fit[:, 2], len(turn))
+            within = (x > box[0]) & (x < box[2]) & (y > box[1]) & (y < box[3])
+            x, y, turn = x[within], y[within], turn[within]
         col = np.clip(np.rint((x - box[0]) * scale + pad).astype(np.int64), 0, size[0] - 1)
         row = np.clip(np.rint((y - box[1]) * scale + pad).astype(np.int64), 0, size[1] - 1)
-        count = int(inside[row, col].sum())
-        if count > most:
-            best, most = start, count
-    return best
+        depth = inside[row, col]
+        on = depth > 0
+        points.append((x[on], hand * y[on], turn[on]))
+        depths.append(depth[on])
+    counts = [0]
+    for trial in trials:
+        if isinstance(trial, _Trial):
+            border = _sheet_border(sheet * [1.0, hand], corners, trial.spacing)
+            tree = cKDTree(border) if len(border) else None
+            counts = [int(trial.whole(*p, border, tree).sum()) for p in points]
+        else:
+            counts = [int((d >= max(trial, 1.0 / scale)).sum()) for d in depths]
+        if max(counts) > 0:
+            break
+    return starts[int(np.argmax(counts))]
+
+
+def _alternated(alternate, i, j):
+    """How far Alternate turns the shapes of the lattice's cells (i, j), radians."""
+    if alternate == "none":
+        return np.zeros(len(i))
+    odd = ((j if alternate == "rows 180" else i + j) % 2).astype(np.float64)
+    return odd * (math.pi / 2 if alternate == "checker 90" else math.pi)
 
 
 def _face_holes(holes, face, V, corners, UV, period, layout, sx, sy, axis, angle, offset, randomness=0.0, seed=0,
                 inset=None, check=None, alternate="none", cell_kind=None, name=None, flat=False, girth=None,
-                footprint=None, margin=0.0, height=0.0, clear=0.0, anchor=None):
+                footprint=None, margin=0.0, height=0.0, trials=(0.0,), anchor=None, basis=None, fit=None,
+                chart=False):
     """Centres, axes and frames of the holes on one CAD face (corners: (k, 3) vertex numbers of its
     triangles, UV: (k, 3, 2) their surface parameters), with `inset` (Voronoi) each one's cell
     (unit polygons in its frame) or None, and how much each one grows with the face's girth (1
     unless girth "scale"). name: what the log calls it; flat: UV is already in mm (an unfolded
     sheet of faces); girth: None, or how the pattern follows a face that closes around one way
     (GIRTH: rows then fitted between its ends, `margin` from them with what stands on each point,
-    `footprint`, see _around)."""
+    `footprint`, see _around). trials: what decides where the layout starts (`_start`). basis: several
+    shapes per cell (see `place`). chart: no centres, only the
+    face's own map: which triangles can be used, the cell each corner lies in ((k, 3, 2), counted from the
+    layout's start, y to the left of x seen from outside) and the cells around in x and in y."""
     name = name or f"face {face}"
     P = V[corners]
     if not np.isfinite(UV).all(axis=(1, 2)).any():
@@ -631,6 +740,7 @@ def _face_holes(holes, face, V, corners, UV, period, layout, sx, sy, axis, angle
             if whole:
                 holes.note(f"{name} closes around: {int(round(count))} cells around "
                            f"({length:.1f} mm)")
+        sheet = np.stack([X, Y], axis=-1)
         X, Y, tw = X[ok], Y[ok], np.repeat(w[ok], 3)
         box = (X.min(), Y.min(), X.max(), Y.max())
         centroid = (np.sum(tw * X.ravel()) / tw.sum(), np.sum(tw * Y.ravel()) / tw.sum())
@@ -638,20 +748,34 @@ def _face_holes(holes, face, V, corners, UV, period, layout, sx, sy, axis, angle
         # The lattice sits in the middle of the face (of the sheet of joined faces): until 2026-11-10 it
         # started at the CAD surface's own origin, so a plate got margins of 4.5 and 2.5 mm, whichever way
         # its sketch happened to lie. Not along a direction the face closes around in (its cells are fitted
-        # there, and a split cylinder's halves must meet). `clear`: what a shape needs from the border.
+        # there, and a split cylinder's halves must meet).
         if layout in ("rings", "spiral"):
             start = (0.0, 0.0)
         else:  # (`anchor`: the triangles of a sheet's largest face)
-            pick = anchor[ok] if anchor is not None and anchor[ok].any() else np.ones(len(X), dtype=bool)
-            start = _start(X[pick], Y[pick], (X[pick].min(), Y[pick].min(), X[pick].max(), Y[pick].max()),
-                           layout, fsx, fsy, clear, wrap)
+            pick = anchor if anchor is not None and anchor[ok].any() else np.ones(len(ok), dtype=bool)
+            on = sheet[pick & ok]
+            start = _start(sheet[pick], corners[pick], ok[pick], (*on.min(axis=(0, 1)), *on.max(axis=(0, 1))),
+                           layout, fsx, fsy, trials, wrap, face_hand, alternate if cell_kind is None else "none",
+                           None if fit is None else np.asarray(fit) * [fsx, face_hand * fsy, math.pi / 180],
+                           0.0 if varies or inset is not None else randomness, seed)
+        if chart:
+            return ok, np.stack([(X - offset[0] - start[0]) / fsx, face_hand * (Y - offset[1] - start[1]) / fsy],
+                                axis=-1), wrap
         try:
             x, y, turn, li, lj = P2.lattice(layout, fsx, fsy, box, origin=(offset[0] + start[0], offset[1] + start[1]),
                                             center=(centroid[0] + offset[0], centroid[1] + offset[1]),
-                                            pad=(reach if inset is not None else 0.0) + (0.5 * reach if varies else 0.0),
+                                            pad=(reach if inset is not None or basis is not None else 0.0)
+                                            + (0.5 * reach if varies else 0.0),
                                             randomness=0.0 if varies else randomness, seed=seed, wrap=tuple(wrap))
         except ValueError as err:
             raise HoleError(f"{name}: {err}") from err
+        if basis is not None:   # every cell's shapes (y and the turns as seen from outside, like a chart's)
+            many = np.asarray(basis, dtype=np.float64).reshape(-1, 3)
+            k = len(many)
+            x = (x[:, None] + many[None, :, 0] * fsx).ravel()
+            y = (y[:, None] + face_hand * many[None, :, 1] * fsy).ravel()
+            turn = (turn[:, None] + face_hand * np.radians(many[None, :, 2])).ravel()
+            li, lj = np.repeat(li, k), np.repeat(lj, k)
 
         def to_uv(x, y):
             return np.column_stack([(x * c - y * s) / su, (x * s + y * c) / sv])
@@ -693,8 +817,7 @@ def _face_holes(holes, face, V, corners, UV, period, layout, sx, sy, axis, angle
                 amount[~found] = amount[found][near]
         x, y = P2.jitter(layout, x, y, li, lj, amount, fsx, fsy, seed, tuple(wrap))
     if alternate != "none" and cell_kind is None:  # every other cell (or row) turned
-        odd = ((lj if alternate == "rows 180" else li + lj) % 2).astype(np.float64)
-        turn = turn + odd * (math.pi / 2 if alternate == "checker 90" else math.pi)
+        turn = turn + _alternated(alternate, li, lj)
     cells = None
     if cell_kind == "delaunay":  # the triangles between the centres, each around its centroid
         x, y, cells = P2.delaunay_cells(x, y, inset)
@@ -1068,17 +1191,21 @@ def _border_points(V, F, ids, selected, size):
         segments.append(V[edges[fold]])
     if not segments:
         return np.zeros((0, 3))
-    spacing = float(np.clip(size / 8, 0.02, 0.25))
-    return sample_segments(np.concatenate(segments), spacing)
+    return sample_segments(np.concatenate(segments), _border_spacing(size))
 
 
-def _near_border(holes, border, margin):
-    """Holes whose outline comes closer than `margin` to the border (mask)."""
+def _border_spacing(size):
+    """How far apart the border's points are for shapes (or a margin) of `size` mm."""
+    return float(np.clip(size / 8, 0.02, 0.25))
+
+
+def _near_border(holes, border, margin, tree=None):
+    """Holes whose outline comes closer than `margin` to the border (mask); tree: the border's points'."""
     out = np.zeros(len(holes), dtype=bool)
     if not len(holes) or not len(border):
         return out
     reach = holes.radius() * holes.scale + margin
-    tree = cKDTree(border)
+    tree = cKDTree(border) if tree is None else tree
     found = tree.query_ball_point(holes.centre, reach, workers=-1)
     count = np.array([len(f) for f in found])
     if not count.sum():
@@ -1137,7 +1264,7 @@ def _crowded(holes, spacing, scattered=False, reach=None):
             masks[k][max(a, b)] = gone[max(a, b)] = True
     kept = ~gone[i] & ~gone[j] & ~apart
     holes.smallest_web = float(web[kept].min()) if kept.any() else None
-    return twice, close, crowded, int((kept & same & (web < 0)).sum())
+    return twice, close, crowded, int((kept & same & (web < -1e-6)).sum())      # (side by side is no overlap)
 
 
 def _web(holes, a, b):
@@ -1320,13 +1447,18 @@ def cutter(holes, reach=0.0):
     return field
 
 
-def relief(holes, softness, band):
+PROFILES = ("flat", "dome", "pyramid")
+
+
+def relief(holes, softness, band, profile="flat"):
     """Field 0..1 for a Surface Pattern: 1 on each shape's top, falling to 0 at its outline over
     `softness` mm (a smooth step inside the outline, so the base keeps the shape's size; 0 = a
     sharp edge), the same all along the shape's axis from `band` mm above the face to `band` mm
     into it, but at most half the wall under the shape (holes.wall): an offset by it must not move
     the wall's far side too (2.5 mm wall, band 2, dimples 0.5 deep: the far side was touched). 0
-    between the shapes and farther away. Overlapping shapes: the higher value."""
+    between the shapes and farther away. Overlapping shapes: the higher value. profile: instead of that flat
+    top, "dome" = round from the outline to the middle (an ellipsoid over a round shape), "pyramid" = straight
+    up from the outline to the middle."""
     n = len(holes)
     wall = holes.wall if holes.wall is not None else np.full(n, np.nan)
     holes.outer = np.full(n, float(band))
@@ -1334,11 +1466,15 @@ def relief(holes, softness, band):
     data = _Shapes(holes)
     soft, band = float(softness), float(band)
     inner = data.arrays[7]
+    half = np.maximum(holes.widths() / 2, 1e-6) if profile != "flat" else None
 
     def fn(ctx):
         out = np.zeros(ctx.grid.shape, dtype=np.float32)
         for k, box, across, along in data.around(ctx.grid):
-            if soft > 0:
+            if half is not None:
+                t = np.clip(-across / float(half[k]), 0.0, 1.0)
+                value = np.sqrt(t * (2 - t)) if profile == "dome" else t
+            elif soft > 0:
                 t = np.clip(-across / soft, 0.0, 1.0)
                 value = t * t * (3 - 2 * t)
             else:
@@ -1347,6 +1483,7 @@ def relief(holes, softness, band):
             block = out[box]
             np.maximum(block, value, out=block)
         return ctx.xp.asarray(out)
-    field = Field(fn, _digest("relief", data.key(soft, band)), f"relief({len(data)})", cache=True, range=(0.0, 1.0))
+    key = (soft, band) if half is None else (profile, band)
+    field = Field(fn, _digest("relief", data.key(*key)), f"relief({len(data)})", cache=True, range=(0.0, 1.0))
     field.extent = data.bounds(holes.bounds)
     return field

@@ -1,0 +1,42 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "The raised lozenges of checker plate, every other one turned. Connect your CAD bodies to the pattern's Body and your part to Texture's Body, pick the faces, then show Texture.",
+  "nodes": [
+    {
+      "id": "pattern",
+      "type": "pattern.surface",
+      "inputs": {
+        "faces": "",
+        "shape": "diamond",
+        "size": 2.5,
+        "length": 10.0,
+        "layout": "grid",
+        "spacing": 4.0,
+        "rotation": 45.0,
+        "alternate": "checker 90",
+        "profile": "dome",
+        "margin": 1.5
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": "textured",
+      "type": "implicit.texture",
+      "inputs": {
+        "height": 1.0
+      },
+      "links": {
+        "pattern": "pattern.out"
+      },
+      "pos": [
+        680,
+        0
+      ]
+    }
+  ]
+}

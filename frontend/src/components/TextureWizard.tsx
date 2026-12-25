@@ -5,7 +5,7 @@ import { useStore } from '../store'
 import type { EngineNode, GraphEdit, QuickField } from '../types'
 import { parseFaceKeys, resolveFaces } from '../types'
 import {
-  AMPLITUDE, SHAPE_TEXTURES, type Source, TEXTURES, type TextureKind, maskFade, meshAndExport,
+  AMPLITUDE, SHAPE_TEXTURES, type Source, TEXTURES, type TextureKind, hideCovers, maskFade, meshAndExport,
   modifyEdit, patternNode, slotAnchor, textureFields, withSource,
 } from '../viewActions'
 import { closeOtherWizards, registerWizard } from '../wizards'
@@ -177,7 +177,7 @@ function settle() {
   if (!made) return
   if (st.picking && pickNodes(st, made).includes(st.picking.node)) st.setPicking(null)
   const shown = made.texture ? shownResult(st, made) : null
-  if (shown && shown !== made.cad && useStore.getState().visible.includes(made.cad)) useStore.getState().toggleVisible(made.cad)
+  if (shown && shown !== made.cad) hideCovers(made.cad, shown)
 }
 
 /** Goes to a step: the first picks the faces, the others stop that. */
@@ -473,6 +473,7 @@ function TextureStep({ made }: { made: Made }) {
       <div className="tex-kinds">{TEXTURES.map(button)}</div>
       <div className="muted small">Shapes on the faces</div>
       <div className="tex-kinds">{SHAPE_TEXTURES.map(button)}</div>
+      <div className="muted small">Weaves, scales, tiles, coral, cracks, basalt, wood…: right-click the face ▸ Texture ▸ Woven and tiled, or Grown and random.</div>
       {p?.kind ? <div className="muted small">{KIND_HINTS[p.kind.kind]}</div>
         : <div className="muted small">{p ? `The pattern is ${p.src}: its settings are on its node.` : 'No pattern is connected.'}</div>}
       {fields.map((f) => <Setting key={`${f.node}.${f.port}`} node={f.node} port={f.port} label={f.label} />)}

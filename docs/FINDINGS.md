@@ -4777,3 +4777,196 @@ and Shock while stalled (the shock and 450 N m the other way). Pictures: `docs/o
   over the limit. Now nothing grows while the check's safety factor reaches the target, `SUPPORT_NEAR` is 3, and
   `shape.VERSION` 2 (saved fits are fitted again); the four cases settle at round 0, and the card says "nothing to
   move at safety factor 2.05 (2 asked)".
+
+### A shell with openings instead of bars and joints (2026-12-21/22)
+
+The user, on the bars' joints: "it failed to make the joints look good. Can you try it", with the reference picture again. Zoomed in, the
+reference has no bars and no joints: it is a shell of flat walls with rounded triangular openings, each with two outlines (a crisp rim on
+the flat face, a sloped band 3-4 mm wide down to a smaller throat), its legs in a front layer and the chord behind it. What is left between
+the openings are the members, and the fillets of the joints are the openings' corner radii: nothing has to be joined. Prototype scripts in
+`docs/organic_parts/shell_prototype/` (not in the engine); pictures `shell_vs_reference.png`, `shell_bracket_first_try.png`.
+
+Hanger (`cad2.py`, `gen.py`): the sample's design space redrawn with the reference's proportions (eyes 21 mm from the ends, the middle one
+11 mm higher, 8 mm plate, 15 mm countersinks, dished eyes, outer edges sharp: the generator rounds them), optimized as before (Walls 6, Min
+thickness 5, Keep 40%). The front wall came out as a V from each eye to the plate and the back wall as a post behind each V: the
+reference's own layout, 8 openings once the posts are drawn in front too. `graph2d.members` traces the lines per wall; legs of two eyes meet
+at the plate, end legs go to the part's corners. In the plane (`plane.py`, exact distances on a raster): legs as tapered hulls of the eye's
+disc and the plate's end, inside corners closed by a disc of 16 mm; openings = the outline moved in by a leg's width, less the posts
+(flared into their eyes), blended (sides gently bowed), corners round. `section`: face, band (3 wide, 4.8 deep), throat, creases about 0.9.
+Then the recessed chord (crisp in front, a fillet behind), ribs with a concave back, the outer form rounded wide at the ends. 14 s at 0.4 mm.
+- One piece, inside the design space (0.2 mm at most, at single samples), 77 cm3, 99 g: safety factor 4.97, 0.114 mm; the optimizer's own shape 8.02,
+  0.114 mm. Peak at the middle eye, sideways load. The chord is the reference's: the optimizer drew it in other runs (eyes at one height,
+  Keep 50%), not in this one.
+- Keep decides whether the V's open: 42% with the middle eye at 30 mm filled them; 36% lost two of the three posts.
+- What went wrong on the way: a distance blended with another along a leg gives a dent (fade the band's width instead); two outlines that
+  coincide leave a line of zeros (a nibble in the top edge); the plate joined flush with the front wall showed lines through the face
+  (start it 3.5 mm behind).
+
+Table bracket (`brwalls.py`, `brgen.py`; its design space is a hollow square-tube tee, every wall flat and 8 mm thick): no graph, each
+wall's density outline smoothed, closed by 4 mm, cut with the band, all walls one blend, members run out over a wall's borders so they meet
+in the corner. A first try: one piece, 70 cm3, safety factor 0.437, 4.47 mm (bars 0.360, 10.8 mm at about 44 cm3: stiffer, but 60% heavier). Left:
+small triangles filled into gussets, uneven corners where members change wall, a thin neck at one leg eye (the peak, 110 MPa); with less
+growth that eye falls off. Replaced by the version below.
+
+The bracket again, from its members (2026-12-22; `trace3.py`, `net.py`, `brgen2.py`, `size.py`; picture `shell_bracket_versions.png`): one
+generator, two looks, bars (no band) and shell (band 2.0 wide, 2.8 deep). `net.graph` puts the engine's traced members (27, from `bars.trace`)
+into the walls: a joint lies in the middle of its wall, a member that changes wall gets a corner joint both walls share, joints nearer than
+11 mm are one. Then every wall is one 2D outline (its members as strips, its eyes as rings), walls overlap in square corner boxes, a ball
+rolled round the outside (3D closing by exact distances) makes every inside corner an arc and one inside rounds the edges. So a joint is
+never a join of finished bars, and there are no plates, lofts or fits. About 30 s at 0.36-0.4 mm.
+
+Same loads, `check.py` at the recipe's detail (fine), stress read at the surface; all one piece, outside the design space by at most 0.2 mm:
+
+| | mass | safety factor | bends |
+|---|---|---|---|
+| Optimizer's own shape | 42.8 g | 0.48 | 10.3 mm |
+| Bars as in the editor (PicoGK, square) | 45.1 g | 0.238 | 10.9 mm |
+| New bars (`sizes_bars.json`) | 43.9 g | 0.373 | 15.5 mm |
+| Shell (`sizes_shell.json`) | 63.9 g | 0.594 | 6.4 mm |
+
+(The 0.360 further up for the editor's bars was read before 2026-12-15, at the element centres.) Every version, the optimizer's too, is
+far under 1: the loads are too much for this design space at Keep 13%.
+- The new bars look right and beat the editor's bars in strength, but they bend 42% more, and the optimizer's own shape is still both
+  stronger and stiffer for its mass (not looked into why; its members are curved, these straight in the walls' middle planes).
+- Sizing (`size.py`: widths and rings from the part's own stress at one mass, about 20 s a round): by mean energy better than by the
+  members' peak stress on both strength and stiffness (after 7 rounds 0.366 / 13.4 mm against 0.363 / 14.0; 0.392 / 13.2 going on).
+- Joints left where the optimizer had them instead of in the wall's middle: tabs at every corner, and weaker (0.392 against 0.491).
+- Check the thinnest section after sizing: it had thinned four eyes' rings to 2.6 mm where the recipe says Min thickness 4, which read
+  0.51 / 13.1 mm at 42.8 g; held to 4 mm the same mass gives 0.38-0.40 / 18-19 mm. The strength was the broken rule. `RLOW` is 4 now.
+- The sizing's medium detail flatters thin bars: 0.483 there, 0.373 at fine (rounded edges and 1.4 g less in the second).
+- The peak sits at the cavity's sharp inside corner (y, z = 20) with fillets of 2.4 and of 4.5 mm: the crop takes them off there. Fillets
+  allowed 2 mm into the hollow moved the peak to a corner of the leg at the same safety factor (0.355 against 0.359), so that corner alone
+  is not what limits the part.
+- Left: the inside corners at the back, where members of three walls meet, are a little lumpy; `net.tee()` is written for this part, so an
+  editor version needs the walls found from the CAD faces.
+
+Works where the design space is flat walls (or Walls makes it one). Members free in the middle of a solid space have no wall to be cut from.
+
+### One outline folded round the walls: joints without joining (2026-12-23)
+
+The user on the bars above: better, but still a bit rough, "mainly the joints", not the surface finish; then the same part with other
+loads. Prototype `skin.py`, `polish.py`, `size3.py`, `sections.py`, `setup2.py` in `shell_prototype/`; not in the engine. Pictures
+`shell_bracket_polished.png` (yesterday against now), `shell_bracket_new_loads.png`; STL files in `samples/` (untracked).
+
+What was rough: every wall was an outline of its own and the walls were joined where they met, so a member changing wall got a knob, a
+step or teeth there, and members met at whatever angle the trace gave. Now there is one outline:
+- `Skin`: the design space's outside, hollow filled, bores plugged, open ends extended, outside edges rounded to R 10, inside corners to 8.
+  A sheet all the walls share.
+- Members are strips along curves on it that bend least in the sheet; joints are soft pins; members within 55 degrees of straight through a
+  joint are one curve. Strips and eye rings are one outline, each opening's corners arcs of min(7, 0.75 x its inscribed radius).
+- The outline goes through the wall to an even depth, 7 mm (8 at the eyes): a member goes round a corner as a folded strip does. The part's
+  own outside is rounded by 5 only, which keeps the corners thick.
+- Short arms at eyes widen from the bar to the ring, up to the first joint only.
+- Round an eye the outline goes in along the eye's axis, not along the sheet's normal: beside the leg the softened normals fan out and gave
+  the lower rings a beak.
+
+Same loads as above, then the new load setup (held at the two top eyes instead; four load cases: push along, push across, pull on the left
+underside eye, weight on the right one and a leg), all settings the same, only the members' widths sized (`size3.py`). Fine detail:
+
+| | mass | safety factor | bends |
+|---|---|---|---|
+| Original loads, bars of 12-22 | 43.9 g | 0.373 | 15.5 mm |
+| Original loads, now (`sizes_polished.json`) | 43.7 g | 0.349 | 19.3 mm |
+| New loads, the optimizer's own shape | 39.3 g | 1.02 | 3.49 mm |
+| New loads, now (`sizes_new_loads.json`) | 54.2 g | 1.70 | 2.35 mm |
+
+Both: one piece, bores 12.50, rings 4.0, no member thinner than 70% of its nominal section, at most 0.34 mm outside the design space (the
+sharp inside corner between leg and beam, 0.1-0.2% of the surface points over 0.1 mm), STL files read back watertight.
+- The joints flow on both, untouched between them. Price on the original loads: 6% less safety factor and 25% more bending than
+  the 12-22 bars at the same mass. With the new loads the part cannot be as light as the optimizer's: 40 members at Min thickness 4 and 7 mm
+  deep are 53 g already.
+- The peak with the original loads sits at the tube's inside corner beside a top eye, where the hollow leaves an inner radius of 2-3 mm. A
+  6 mm transition from the eyes' depth to the bars' was weaker (0.297) than 2-4 mm (0.348-0.357), at medium.
+- Sizing by the members' peak stress wandered (0.36 down to 0.24 in five rounds) on the original loads; the best round is kept, not the last.
+- A bug worth remembering: the ball that softens the sheet's inside corners rolled round the grid's edge too and cut the top rings open. It
+  looked like bad sizing (bends 148 mm) until the part was looked at whole. `Skin` now checks its points lie on itself, and `sections.py`
+  measures every member's section along its line.
+- Drawing at 0.3 mm with the values smoothed over 0.4 mm takes the sampling's ticks off the sides.
+- Left: at the sharp inside corner between leg and beam the folded arm is a round lobe, with a small step where the leg's strip starts
+  (new loads, left front). `net.tee()` and the hollow are still written for this part.
+
+### Folded bars in the editor (2026-12-24)
+
+The user on the pictures above: build it in. Now a choice on Topology Optimization's card: Members as bars, Joints *folded*
+(`engine/fea/folded.py`, `nodes_fea._folding` / `draw_folded`, tests `tests/test_folded.py`). The prototype knew the bracket: its
+walls, its hollow and its eyes were typed in. The engine reads them from the CAD faces:
+- *The outside* (`outside`): every hole closed by a lid, and the closed shells that are left with something in them. A hole in a face
+  is a border loop that goes round the other way in the face's own (u, v), beyond which the next face goes down into the material (a
+  boss's foot goes up). A hole through a fillet has its mouth on several faces and is known by its wall. Then a ray straight in from
+  6000 points of the outside gives the walls' thickness; when most of them meet no hollow the part is solid, and the card asks for Walls.
+- *The rounding* gives way (`ROUND_LESS`: x 0.7, 0.5, 0.35) where a ball of 10 mm (for 8 mm walls) does not get into the part's shape.
+- *The eyes* are the hollow cylinders of the supports' and loads' faces. One through both walls of a hollow part gets a tube between its two
+  rings, or, where the walls are closer together than half their thickness (the hanger's shafts: 1 mm), its rings meet halfway.
+- *The widths* come from the part's own stress on Optimize (`sized`): draw, analyse, widen what is stressed over the middle, thin the
+  rest, at the optimized shape's own weight, at most 6 rounds, and the best round is kept, since stress alone wanders. Saved after every round.
+
+Measured on five parts through the node or its result function, GPU, stress read at the surface, all one piece:
+
+| part (walls) | bars | folded: mass, safety factor, deflection | the optimized shape | Optimize after the optimization |
+|---|---|---|---|---|
+| table bracket, first loads (8 mm, fine) | 23, 4-7.5 mm | 44.2 g, 0.27, 20.7 mm | 42.8 g, 0.48, 10.3 mm | 150 s |
+| table bracket, new loads (8 mm, fine) | 28, 4-12 mm | 54.9 g, 1.64, 2.25 mm | 39.2 g, 1.02, 3.49 mm | 193 s |
+| shaft hanger (Walls 6, a plate as Keep, 9 load cases) | 11, 11-15 mm | 89.0 g, 7.5, 0.290 mm | 99.5 g, >10, 0.234 mm | 239 s |
+| round tower (Walls 5, 4 load cases) | 28, 3.5-15 mm | 36.3 g, 4.96, 0.594 mm | 36.3 g, 3.54, 0.505 mm | 179 s |
+| housing (a hollow box, 4 load cases) | 17, 6.8-15 mm | 39.7 g, 1.61, 0.736 mm | 39.7 g, 2.7, 0.471 mm | 148 s |
+
+A preview afterwards takes 14-26 s for the first time in a process (drawing kept on the SSD), against three minutes for the same housing's
+lofted joints. The look costs something: at about the same weight a folded part bends 18-100% more than the optimizer's own shape, and only the
+tower came out stronger. The bracket fails under its first loads either way. Shape optimization (strengthen, 4 rounds) on top of the
+folded housing took it from 1.61 to 1.91 without adding weight. Pictures: docs/organic_parts/folded_bars.png.
+
+What went wrong on the way, each now in a test:
+- A blind hole's flat bottom and the lid over it are a closed shell of no volume. Rounding made it 1e-13 or -1e-13, so on the round tower
+  one eye of six counted as a body of its own, and the skin grew a disc in the middle of the part: ragged flakes round that eye.
+  A shell now needs a volume of 1e-5 x area^1.5.
+- Round an eye the outline goes straight in along the hole's axis. It did so for two walls' depth, so an eye near the part's edge took a slice
+  of the wall beside it along: a ragged ledge under each of the tower's lower eyes. Now it stops at 1.15 x the wall (`EYE_PAST`; at 1.4 there
+  was 15-50 mm3 left of it, at 1.15 5-30, which is the ring's own outline folded round the edge).
+  Measured from the skin alone the limit chipped the bracket's lower rings, which stand beside an inside corner where the skin rises off
+  the part; it is the lesser of that and the depth under the eye's own plane.
+- The tubes' ends had sharp edges, which fall between the samples and came out as teeth. Their edges are arcs now, and a fillet joins tube and ring.
+- The hanger's shafts had a wavy bead between the front eye and the back wall: Walls' hollow, 1 mm wide there, was cut along the ring's own
+  side, two surfaces in one place. A solid drum in the gap ended in a sharp crescent on the sloped back face; rings that go on until they meet
+  have no end to hide.
+- The values stopped at 5 k outside the solid. A 5 mm fillet reads them farther out, so the Keep plate swelled all round and its rim got chips
+  where the design space ends. `_far_out` makes them distances again (0.3 mm at worst, 3 mm out and beyond).
+- Bars at most 1.15, then 1.6 x as wide as the walls: the housing stuck with all bars at the limit, 10 g under its target (safety factor 1.08
+  at 29.6 g). With 3 x: 1.61 at 39.8 g.
+- The thinnest bars can weigh more than the optimized shape (they are as deep as the walls): sizing to the shape's weight then left every bar at the
+  minimum. The target is at least 1.2 x the thinnest drawing's weight, so the bracket's second setup weighs 55 g, not 39.
+- Members traced as straight chords cut through a tube's hollow at its corners ("no members on its walls"): they are traced along their own lines.
+- Openings under 3 k of inscribed radius are filled, but two slots under the hanger's plate stayed. The skin runs on into Keep, and in there all
+  openings are one: they are now told apart by what shows of the skin. Those two were triangles of 10 x 16 mm that the 5 mm fillet to the
+  plate then closed but for a crescent, so an opening at Keep must hold 0.8 x that fillet's radius (`_fill_slits`).
+- In the editor the Final view stopped at every try ("the PC can give out only 2.4 GB more"), with folded and lofted bars alike: 6 view
+  workers were planned at 0.75 GB each and committed 1.3 (0.5 GB resident; Windows counts a process's GPU memory as committed).
+  `_parallel_slots` now counts `GPU_WORKER_COMMIT` for each one that starts: 3 workers, Final in 5.6 s, 6.4 GB left at the least.
+- Two of these runs at once took the PC to 3 GB of commit room and the analyses refused to run: a run holds about 5 GB.
+
+What is left: the inner face of the hanger's rail has faint stripes in a picture (0.03 mm off a smooth curve); bars on walls inside a part are
+not drawn (the card says so); Gap to faces is not kept; `recipes/topo_hanger.json` still asks for lofted joints with 7 mm bars.
+
+## Hole Pattern: where the rows start (2026-12-25)
+
+Slots of 2.5 x 12 mm, 8 to 16 mm apart, on the sample case's wall: "0 holes, all near the border", though a row of 24 fits.
+`holes._start` chooses between the lattice through the face's middle and the ones half a cell off; it counted the centres that lie
+Edge margin + half the *width* inside the face, so two rows whose ends stuck out beat the one row that fits.
+
+700 random patterns (13 kinds of shape; plates, a plate with a cut-out, an L, a disc, a tube; turned, scaled, leaning), each also placed
+from all four starts:
+
+| | before | now |
+|---|---|---|
+| the best start chosen | 55% | 100% |
+| shapes placed | 16,381 | 17,687 (as many as from the best start) |
+| nothing placed though some would fit | 38 | 0 |
+
+- Now the shapes themselves are laid flat and dropped by the same check that drops the holes later (`_near_border`), against the face's own
+  edges (those only one of its triangles has, so a tube's seam is none). Time: the same within 0.2 s for 45,000 shapes.
+- Pattern on Faces had it the other way round, with a circle around the whole part: 12 x 4 mm bars on 120 x 26 mm stood in one row of 8
+  where two rows fit. By its footprints 81 layouts got 2,543 copies instead of 2,406. A copy that touches the margin exactly must count,
+  and so must one that `_shrink_to_edges` trims by up to 5%: testing only the trimmed size lost a row on round dimensions.
+- Left on the old rule: random Voronoi cells (each cell is different; a regular cell in their place chose no better, and moved the lamp's
+  pattern for nothing), triangles, and copies fitted to cells. Relief Pattern shares the function and moved in none of 378 comparisons.
+- With Randomness the best start is chosen 91% of the time (49% before): shapes also drop out by coming too close to each other.
+- Saved recipes: `fea_holes` 19 -> 20 holes, `offset_faces_demo` 20 -> 22; the others stand where they stood.

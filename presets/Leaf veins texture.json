@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Veins with ever finer ones between them. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it. Every Seed gives another one.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "leaf veins",
+        "spacing": 16.0,
+        "height": 1.2
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

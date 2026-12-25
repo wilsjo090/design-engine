@@ -204,7 +204,12 @@ export function CadEdges({ look, options, ghost, clip, box, hide }: {
 
 /** A CAD body (a view of kind `cad`), drawn in the chosen style. `node`: the shown node, whose CAD faces
  *  make the edges (a list item's piece or a detail has none: edges by angle). */
-export function CadBody({ view, node, wireframe, ghost, clip, box, patch, hide }: {
+/** A body drawn a hair farther away than it is, for `behind` others in the same place drawn over it. */
+export const pushedBack = (behind: number) => (behind
+  ? { polygonOffset: true, polygonOffsetFactor: Math.min(behind, 3), polygonOffsetUnits: 3 * Math.min(behind, 3) }
+  : { polygonOffset: false, polygonOffsetFactor: 0, polygonOffsetUnits: 0 })
+
+export function CadBody({ view, node, wireframe, ghost, clip, box, patch, hide, behind = 0 }: {
   view: ViewMesh; node?: string; wireframe: boolean; ghost?: boolean; clip: THREE.Plane[]
   /** cut at this box (a detail in it, or this is the detail) */
   box?: CutBox | null
@@ -212,6 +217,8 @@ export function CadBody({ view, node, wireframe, ghost, clip, box, patch, hide }
   patch?: boolean
   /** list items drawn by their pieces instead (store.pieces): not drawn here */
   hide?: number[]
+  /** how many bodies in the same place are drawn over it */
+  behind?: number
 }) {
   const options = useCadLook()
   const look = useLook(view, patch ? undefined : node)
@@ -247,11 +254,11 @@ export function CadBody({ view, node, wireframe, ghost, clip, box, patch, hide }
         userData={patch ? {} : { placeable: true, menu: node && !ghost ? { view: node } : undefined }}>
         {style === 'lines'
           ? <meshBasicMaterial key={key} color={LINES_FACE} transparent={transparent} opacity={opacity}
-              depthWrite={!transparent} side={side} clippingPlanes={clip} {...cut} />
+              depthWrite={!transparent} side={side} clippingPlanes={clip} {...pushedBack(behind)} {...cut} />
           : <meshStandardMaterial key={key} color={colors ? '#ffffff' : options.color} vertexColors={!!colors}
               metalness={0.08} roughness={0.5} envMap={env} envMapIntensity={CAD_ENV} wireframe={wireframe}
               visible={surface} transparent={transparent} opacity={opacity} depthWrite={!transparent} side={side}
-              clippingPlanes={clip} {...cut} />}
+              clippingPlanes={clip} {...pushedBack(behind)} {...cut} />}
       </mesh>
       {sectioned && (
         // the inside seen through the cut: back faces in one flat colour read as a solid cut face

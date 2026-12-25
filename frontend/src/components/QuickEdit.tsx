@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode, type SyntheticEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type PointerEvent, type ReactNode, type SyntheticEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useStore } from '../store'
 import type { NodeSpec, PortSpec, PromptState, QuickEditState, QuickField } from '../types'
@@ -12,6 +12,8 @@ export const QUICK_INPUTS: Record<string, string[]> = {
   'sim.load': ['amount', 'direction', 'vector'],
   'pattern.holes': ['shape', 'size', 'spacing', 'depth', 'height'],
   'pattern.surface': ['shape', 'size', 'spacing'],
+  'pattern.relief': ['design', 'spacing', 'strand', 'height', 'level', 'frame', 'gaps', 'randomness', 'seed'],
+  'pattern.grille': ['shape', 'profile', 'size', 'spacing', 'depth', 'margin'],
   'pattern.text': ['text', 'height'],
   'pattern.picture': ['path', 'width'],
   'implicit.offset': ['distance'],
@@ -112,6 +114,8 @@ export function QuickEdit({ state, onClose }: { state: QuickEditState; onClose: 
   const specs = useStore((s) => s.specs)
   const edges = useStore((s) => s.edges)
   const ref = useRef<HTMLDivElement>(null)
+  /** where its title was dragged to (it opens at the cursor, on what is being changed) */
+  const dragged = useRef<{ x: number; y: number } | null>(null)
   const closing = useRef(false)
   const main = nodes.find((m) => m.id === current.node)
   const gone = !main || !specs[main.data.typeId]
@@ -135,9 +139,33 @@ export function QuickEdit({ state, onClose }: { state: QuickEditState; onClose: 
     el.style.top = '0px'
     const w = el.offsetWidth, h = el.offsetHeight
     const clamp = (v: number, size: number, room: number) => Math.max(MARGIN, Math.min(v, room - size - MARGIN))
-    el.style.left = `${clamp(x + OFFSET, w, window.innerWidth)}px`
-    el.style.top = `${clamp(y + OFFSET, h, window.innerHeight)}px`
+    el.style.left = `${clamp(dragged.current?.x ?? x + OFFSET, w, window.innerWidth)}px`
+    el.style.top = `${clamp(dragged.current?.y ?? y + OFFSET, h, window.innerHeight)}px`
   })
+  const drag = (e: PointerEvent<HTMLDivElement>) => {
+    const el = ref.current
+    if (!el || e.button !== 0 || (e.target as Element).closest('button')) return
+    const head = e.currentTarget, id = e.pointerId
+    const box = el.getBoundingClientRect()
+    const dx = e.clientX - box.left, dy = e.clientY - box.top
+    head.setPointerCapture(id)
+    const move = (m: globalThis.PointerEvent) => {
+      dragged.current = {
+        x: Math.max(MARGIN, Math.min(m.clientX - dx, window.innerWidth - box.width - MARGIN)),
+        y: Math.max(MARGIN, Math.min(m.clientY - dy, window.innerHeight - box.height - MARGIN)),
+      }
+      el.style.left = `${dragged.current.x}px`
+      el.style.top = `${dragged.current.y}px`
+    }
+    const end = () => {
+      head.removeEventListener('pointermove', move)
+      head.removeEventListener('pointerup', end)
+      head.removeEventListener('pointercancel', end)
+    }
+    head.addEventListener('pointermove', move)
+    head.addEventListener('pointerup', end)
+    head.addEventListener('pointercancel', end)
+  }
 
   // The first field that can be edited gets the focus, its text selected (again after following a link).
   useEffect(() => {
@@ -187,7 +215,7 @@ export function QuickEdit({ state, onClose }: { state: QuickEditState; onClose: 
       onKeyDown={(e) => { stop(e); if (e.key === 'Escape') { e.preventDefault(); cancel() } }}
       onKeyUp={stop} onPointerDown={stop} onMouseDown={stop} onClick={stop} onDoubleClick={stop}
       onContextMenu={stop} onWheel={stop}>
-      <div className="vp-quick-head">
+      <div className="vp-quick-head grab" title="Drag to move this box" onPointerDown={drag}>
         {trail.length > 1 && (
           <button className="vp-quick-back" title={`Back to ${trail[trail.length - 2].node}`}
             onClick={() => setTrail((t) => t.slice(0, -1))}>‹</button>
@@ -277,7 +305,7 @@ export function NamePrompt({ prompt, onClose }: { prompt: PromptState; onClose: 
       }}
       onKeyUp={stop} onPointerDown={stop} onMouseDown={stop} onClick={stop} onContextMenu={stop} onWheel={stop}>
       <div className="vp-quick-head"><b>{prompt.label}</b></div>
-      <input className="vp-quick-field vp-quick-name" autoFocus spellCheck={false} value={text}
+      <input className="vp-quick-field vp-quick-name" autoFocus onFocus={(e) => e.currentTarget.select()} spellCheck={false} value={text}
         onChange={(e) => setText(e.target.value)} />
       <div className="vp-quick-foot">Enter ✓ · Esc</div>
     </div>,

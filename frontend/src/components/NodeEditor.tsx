@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { STAGE, VIEW } from '../look'
+import { ToolLabel } from './Icon'
 import {
-  Background, BackgroundVariant, Controls, MiniMap, ReactFlow, useReactFlow, useStoreApi,
-  type Connection, type Edge, type FinalConnectionState, type IsValidConnection, type Node, type NodeChange,
+  Background, BackgroundVariant, Controls, MiniMap, ReactFlow, useReactFlow, useStore as useFlowStore, useStoreApi,
+  type Connection, type Edge, type FinalConnectionState, type IsValidConnection, type MiniMapProps, type Node, type NodeChange,
   type Viewport,
 } from '@xyflow/react'
 import { useShallow } from 'zustand/react/shallow'
 import { api } from '../api'
-import { clearSpot, isClip, isFieldNode, unselectFrames, useStore, type Clip } from '../store'
-import { GROUP_IN_ID, GROUP_OUT_ID, outputType } from '../graphConvert'
+import { asName, isClip, isFieldNode, unselectFrames, useStore, type Clip } from '../store'
+import { GROUP_IN_ID, GROUP_OUT_ID } from '../graphConvert'
 import {
   FRAME_COLORS, contents, foldedEdges, frameNodes, hiddenBy, isFrameId, type Frames,
 } from '../graphFrames'
@@ -17,14 +19,18 @@ import { HelpPanel } from './HelpPanel'
 import { NODE_DRAG_TYPE, addFromLibrary } from './NodeLibrary'
 import { NodePalette, compatibleInput, compatibleOutput, type PaletteFilter } from './NodePalette'
 import { NamePrompt } from './QuickEdit'
+import { switchLook } from './Toolbar'
 import { ViewportMenu } from './ViewportMenu'
 import { WirePeek } from './WirePeek'
 import type { EngineNode, MenuEntry, MenuItem, PromptState } from '../types'
 import { CATEGORY_COLORS, DISPLAYABLE, GROUP_PREFIX, bypassInput } from '../types'
+import { between, createsCycle, fitting, link, portType, useLink, type LinkFrom } from '../linking'
 import { FAR_ZOOM, LONG_WIRE, SHARED_WIRES, drawnEdges, hoverWires, useWires } from '../wires'
 
 const nodeTypes = { engine: EngineNodeComponent, groupIn: GroupIONode, groupOut: GroupIONode, graphFrame: GraphFrameNode }
 const NO_FRAMES: Frames = {}
+/** room kept round a graph framed whole: at the left for the tools */
+const CLEAR = { left: '66px', right: '24px', top: '14px', bottom: '46px' } as const
 
 interface PaletteState {
   x: number
@@ -162,6 +168,13 @@ function nodeMenu(id: string, rename: () => void, frame: (ids: string[]) => void
 function viewMenu(): MenuEntry[] {
   const w = useWires.getState()
   return [
+    { kind: 'header', text: 'Look' },
+    menuItem('The part fills the window', () => switchLook(true), {
+      checked: STAGE, title: "The graph lies in a sheet over the part, with small cards; the selected card's settings are in a panel",
+    }),
+    menuItem('Graph and part side by side', () => switchLook(false), {
+      checked: !STAGE, title: 'The classic look: every setting on its card',
+    }),
     { kind: 'header', text: 'Cards' },
     menuItem('Simple cards when zoomed out', () => w.set({ simple: !w.simple }), {
       checked: w.simple,
@@ -215,32 +228,7 @@ function GraphFind({ onClose }: { onClose: () => void }) {
   )
 }
 
-/** True if adding source -> target would create a loop. */
-function createsCycle(edges: Edge[], source: string, target: string) {
-  const stack = [target]
-  const seen = new Set<string>()
-  while (stack.length) {
-    const id = stack.pop()!
-    if (id === source) return true
-    if (seen.has(id)) continue
-    seen.add(id)
-    edges.filter((e) => e.source === id).forEach((e) => stack.push(e.target))
-  }
-  return false
-}
-
 /** Type of a port, also on the input and output nodes of an open group. */
-function portType(nodeId: string, handle: string | null | undefined, side: 'source' | 'target') {
-  const s = useStore.getState()
-  if (s.editing && (nodeId === GROUP_IN_ID || nodeId === GROUP_OUT_ID)) {
-    const def = s.groups[s.editing.name]
-    return (nodeId === GROUP_IN_ID ? def?.inputs : def?.outputs)?.find((p) => p.name === handle)?.type
-  }
-  if (side === 'source') return outputType(s.nodes, s.edges, s.specs, nodeId, handle)
-  const spec = s.specs[s.nodes.find((n) => n.id === nodeId)?.data.typeId ?? '']
-  return spec?.inputs.find((p) => p.name === handle)?.type
-}
-
 /** Why a wire dropped from one port onto another was refused (null: it was not, or the drop was between two
  *  inputs or two outputs, which says nothing). The wire used to snap back without a word. */
 function refusal(from: { nodeId: string; id?: string | null; type: string }, to: { nodeId: string; id?: string | null; type: string }) {
@@ -282,7 +270,7 @@ function groupSelection() {
       const now = useStore.getState()
       const error = now.createGroup(name)
       if (error) now.addLog(error, 'error')
-      else now.addLog(`Grouped into "${name}": Edit opens it, Ungroup puts the nodes back`, 'success')
+      else now.addLog(`Grouped into "${asName(name)}": Edit opens it, Ungroup puts the nodes back`, 'success')
     },
   })
 }
@@ -327,7 +315,7 @@ function SelectionBar({ onFrame }: { onFrame: () => void }) {
       </div>
     )
   }
-  if (!count) return null
+  if (count < 2) return null   // (for one card it lay on the cards above at every click; its menu has the same actions)
   return (
     <div className="selection-bar">
       <span>{count} selected</span>
@@ -339,11 +327,32 @@ function SelectionBar({ onFrame }: { onFrame: () => void }) {
   )
 }
 
+/** The small map, while some card lies outside the view (with all of them in view it says nothing and lay on top of
+ *  the cards in its corner); smaller in a narrow graph. */
+function MapWhenNeeded(props: MiniMapProps) {
+  const outside = useFlowStore((s) => {
+    const [tx, ty, zoom] = s.transform
+    for (const n of s.nodeLookup.values()) {
+      const w = n.measured.width, h = n.measured.height
+      if (!w || !h || n.hidden) continue
+      const x = n.internals.positionAbsolute.x * zoom + tx, y = n.internals.positionAbsolute.y * zoom + ty
+      if (x < -8 || y < -8 || x + w * zoom > s.width + 8 || y + h * zoom > s.height + 8) return true
+    }
+    return false
+  })
+  const small = useFlowStore((s) => s.width < 760 || s.height < 480)
+  // (in Stage's low sheet it covered the cards it is there to find: Fit, Find and Large graph show more there)
+  const low = useFlowStore((s) => STAGE && s.height < 420)
+  if (!outside || low) return null
+  return <MiniMap pannable zoomable {...props} style={{ ...props.style, ...(small ? { width: 130, height: 95 } : {}) }} />
+}
+
 export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
   const { nodes, edges, onNodesChange, onEdgesChange, connect } = useStore(useShallow((s) => ({
     nodes: s.nodes, edges: s.edges, onNodesChange: s.onNodesChange, onEdgesChange: s.onEdgesChange, connect: s.connect,
   })))
   const rf = useReactFlow()
+  ;(window as unknown as { __rf: unknown }).__rf = rf
   const [palette, setPalette] = useState<PaletteState | null>(null)
   const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[] } | null>(null)
   const [prompt, setPrompt] = useState<PromptState | null>(null)
@@ -451,8 +460,13 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     const back = !s.editing && outerView.current?.graph === graph(s.nodes) ? outerView.current.view : null
     if (!s.editing) outerView.current = null
     const t = setTimeout(() => (back ? rf.setViewport(back, { duration: 200 })
-      : rf.fitView({ padding: 0.08, maxZoom: 1, duration: 200 })), 80)
-    return () => clearTimeout(t)
+      : rf.fitView({ padding: STAGE ? CLEAR : 0.08, maxZoom: 1, duration: 200 })), 80)
+    // a graph too big to read whole opens at what is shown in the 3D view, at a size to read
+    const near = !STAGE || back ? 0 : window.setTimeout(() => {
+      const now = useStore.getState(), shown = now.nodes.find((n) => now.visible.includes(n.id))
+      if (shown && rf.getZoom() < FAR_ZOOM) rf.fitView({ nodes: [shown], padding: 0.1, maxZoom: 0.8, duration: 200 })
+    }, 420)
+    return () => { clearTimeout(t); clearTimeout(near) }
   }, [loadCount, rf])
 
   // Pan to a node the 3D view points at (keeps the zoom).
@@ -462,7 +476,7 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     const node = useStore.getState().nodes.find((n) => n.id === focus.id)
     if (!node) return
     const w = node.measured?.width ?? 260, h = node.measured?.height ?? 200
-    rf.setCenter(node.position.x + w / 2, node.position.y + h / 2, { zoom: rf.getZoom(), duration: 300 })
+    rf.setCenter(node.position.x + w / 2, node.position.y + h / 2, { zoom: Math.max(rf.getZoom(), STAGE ? 0.8 : 0), duration: 300 })
   }, [focus, rf])
 
   // Copy / cut / paste / duplicate nodes. Native clipboard events, so text in input fields still
@@ -519,12 +533,14 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
         return
       }
       // over the graph: B bypasses the selected nodes, H collapses them, F puts them in a frame
-      if (mouseInside.current && !typing() && !e.ctrlKey && !e.metaKey && !e.altKey && ['b', 'h', 'f'].includes(e.key)) {
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey ? e.key.toLowerCase() : ''   // (also with Caps Lock on)
+      if (mouseInside.current && !typing() && ['b', 'h', 'f'].includes(plain)) {
         const s = useStore.getState()
-        if (e.key === 'f') { frameIds(pickedForFrame()); return }
+        e.preventDefault()   // (F's own letter was typed into the name it asks for)
+        if (plain === 'f') { frameIds(pickedForFrame()); return }
         const picked = s.nodes.filter((n) => n.selected && n.type === 'engine')
         if (!picked.length) return
-        if (e.key === 'b') s.setNodeFlags(picked.map((n) => n.id), { bypass: !picked.every((n) => n.data.bypass) })
+        if (plain === 'b') s.setNodeFlags(picked.map((n) => n.id), { bypass: !picked.every((n) => n.data.bypass) })
         else s.setNodeFlags(picked.map((n) => n.id), { collapsed: !picked.every((n) => n.data.collapsed) })
         return
       }
@@ -621,7 +637,41 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     useStore.getState().addLog(`Disconnected ${old.target}.${old.targetHandle} from ${old.source} (Ctrl+Z puts it back)`)
   }, [onEdgesChange])
 
+  /** a wire let go over a card, not on one of its ports: the only port it fits, else a list of them; a card
+   *  that cannot take it offers the node that goes between */
+  const dropOnCard = (from: LinkFrom, nodeId: string, x: number, y: number) => {
+    const s = useStore.getState()
+    const node = s.nodes.find((n) => n.id === nodeId)
+    const title = s.specs[node?.data.typeId ?? '']?.title ?? nodeId
+    const ports = fitting(nodeId, from)
+    const linked = Object.fromEntries(s.edges.filter((e) => e.target === nodeId).map((e) => [e.targetHandle ?? '', e.source]))
+    const taken = (p: string) => (from.side === 'source' ? linked[p] : undefined)
+    if (ports.length === 1 && !taken(ports[0].name)) { link(from, nodeId, ports[0].name); return }
+    const ways = between(nodeId, from)
+    const through = (w: (typeof ways)[number]) => () => {
+      const input = s.specs[w.type].inputs.find((p) => (s.catalog?.compatibility[p.type] ?? [p.type]).includes(from.type))
+      if (input) useStore.getState().applyEdit({ add: [{ key: 'between', type: w.type, near: from.node }],
+        links: [{ from: from.node, port: from.handle, to: 'between', input: input.name },
+          { from: 'between', port: s.specs[w.type].outputs[0].name, to: nodeId, input: w.into.name }], select: ['between'] }, `Put ${w.title} in between`)
+    }
+    if (ports.length || ways.length) {
+      setMenu({ x, y, entries: [
+        ...(ports.length ? [{ kind: 'header', text: `Connect ${from.node} to` } as MenuEntry] : []),
+        ...ports.map((p) => menuItem(p.label, () => link(from, nodeId, p.name), { hint: taken(p.name) ? `now ${taken(p.name)}` : undefined, title: p.doc })),
+        ...(ways.length ? [{ kind: 'header', text: `With ${ways[0].title} in between` } as MenuEntry] : []),
+        ...ways.map((w) => menuItem(w.into.label, through(w), { hint: taken(w.into.name) ? `now ${taken(w.into.name)}` : undefined, title: w.into.doc })),
+      ] })
+      return
+    }
+    s.addLog(nodeId === from.node ? 'Not connected: a node cannot feed itself'
+      : `Not connected: ${title} has no ${from.side === 'source' ? 'input' : 'output'} for ${kind(from.type)}`, 'warning')
+  }
+  const dropRef = useRef(dropOnCard)
+  dropRef.current = dropOnCard
+
   const onConnectEnd = useCallback((event: MouseEvent | TouchEvent, state: FinalConnectionState) => {
+    const from = useLink.getState().from
+    useLink.setState({ from: null, over: null })
     if (reconnecting.current) return   // a picked-up wire (onReconnectEnd)
     if (!state.isValid && state.fromHandle && state.toHandle) {   // dropped on a port that cannot take it: say why
       const why = refusal(state.fromHandle, state.toHandle)
@@ -630,6 +680,8 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     }
     if (state.isValid || !state.fromHandle || state.toHandle) return
     const pt = 'changedTouches' in event ? event.changedTouches[0] : event
+    const card = STAGE ? document.elementFromPoint(pt.clientX, pt.clientY)?.closest('.react-flow__node-engine')?.getAttribute('data-id') : null
+    if (card && from) { dropRef.current(from, card, pt.clientX, pt.clientY); return }
     const side = state.fromHandle.type
     const type = portType(state.fromHandle.nodeId, state.fromHandle.id, side)
     if (!type || !state.fromHandle.id) return
@@ -644,9 +696,9 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
     if (!palette) return
     const s = useStore.getState()
     const position = rf.screenToFlowPosition({ x: palette.x, y: palette.y })
-    // (on a wire: below it where the new card covers neither end, which may be a column apart)
-    const id = s.addNode(typeId, palette.insert ? clearSpot({ x: position.x - 130, y: position.y - 20 }, s.nodes)
-      : palette.from?.side === 'target' ? { x: position.x - 130, y: position.y - 20 } : position)
+    // (addNode finds the nearest free spot: on a wire a card covers neither end; from an input it goes to its left)
+    const id = s.addNode(typeId, palette.insert ? { x: position.x - 130, y: position.y - 20 }
+      : palette.from?.side === 'target' ? { x: position.x - 300, y: position.y - 20 } : position)
     const spec = useStore.getState().specs[typeId]
     const compat = s.catalog?.compatibility ?? {}
     if (palette.insert && spec) {
@@ -684,7 +736,11 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
 
   return (
     <div className="editor" ref={container}
-      onMouseMove={(e) => { mouse.current = { x: e.clientX, y: e.clientY }; mouseInside.current = true }}
+      onMouseMove={(e) => { mouse.current = { x: e.clientX, y: e.clientY }; mouseInside.current = true
+        const l = useLink.getState()
+        if (!l.from) return
+        const over = (e.target as Element).closest?.('.react-flow__node-engine')?.getAttribute('data-id') ?? null
+        if (over !== l.over) useLink.setState({ over }) }}
       onMouseLeave={() => { mouseInside.current = false }}
       onDragOver={(e) => {  // a tile of the node library: drop it where it should go
         if (!e.dataTransfer.types.includes(NODE_DRAG_TYPE)) return
@@ -710,7 +766,11 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
         onNodeMouseEnter={(_, node) => hoverWires({ node: node.id })} onNodeMouseLeave={() => hoverWires(null)}
         onEdgeMouseEnter={(_, edge) => hoverWires({ edge: edge.id })} onEdgeMouseLeave={() => hoverWires(null)}
         onNodesChange={onFlowNodesChange} onEdgesChange={onEdgesChange} onConnect={connect}
-        isValidConnection={isValidConnection} onConnectEnd={onConnectEnd}
+        isValidConnection={isValidConnection} onConnectEnd={onConnectEnd} connectionRadius={STAGE ? 14 : 20}
+        onConnectStart={(_, h) => {
+          const type = h.nodeId && h.handleId && h.handleType ? portType(h.nodeId, h.handleId, h.handleType) : undefined
+          if (type) useLink.setState({ from: { node: h.nodeId!, handle: h.handleId!, side: h.handleType!, type } })
+        }}
         edgesReconnectable={false} onReconnect={onReconnect} onReconnectEnd={onReconnectEnd}
         onReconnectStart={(_, edge) => { reconnecting.current = { id: edge.id, moved: false } }}
         onPaneContextMenu={(e) => { e.preventDefault(); setPalette({ x: e.clientX, y: e.clientY }) }}
@@ -726,18 +786,18 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
         onEdgeContextMenu={(e, edge) => { e.preventDefault(); openEdgeMenu(e.clientX, e.clientY, edge) }}
         onEdgeDoubleClick={(e, edge) => insertOn(edge, e.clientX, e.clientY)}
         deleteKeyCode={['Delete', 'Backspace']}
-        colorMode="dark" fitView fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
-        minZoom={0.15} maxZoom={2} proOptions={{ hideAttribution: true }}
+        colorMode="dark" fitView fitViewOptions={{ padding: STAGE ? CLEAR : 0.15, maxZoom: 1 }}
+        minZoom={0.09} maxZoom={2} proOptions={{ hideAttribution: true }}
         defaultEdgeOptions={{ type: 'default' }}
         zoomOnDoubleClick={false}
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="#3a3d44" />
+        <Background variant={BackgroundVariant.Dots} gap={22} size={1.4} color={VIEW.dots} />
         <Controls showInteractive={false} />
-        <MiniMap pannable zoomable nodeColor={(n) => {
+        <MapWhenNeeded nodeColor={(n) => {
           const s = useStore.getState()
           if (n.type === 'graphFrame') return `${s.graphFrames[n.id]?.color ?? '#8a8f98'}40`
           return CATEGORY_COLORS[s.specs[(n.data as { typeId: string }).typeId]?.category] ?? CATEGORY_COLORS.Groups
-        }} maskColor="rgba(20,21,24,0.7)" style={{ background: '#1f2125' }} />
+        }} maskColor="rgba(20,21,24,0.7)" style={{ background: STAGE ? 'var(--panel)' : '#1f2125' }} />
         <WirePeek />
       </ReactFlow>
       {nodes.length === 0 && (
@@ -747,16 +807,16 @@ export function NodeEditor({ paletteSignal }: { paletteSignal: number }) {
       <HelpPanel />
       {finding ? <GraphFind onClose={() => setFinding(false)} /> : nodes.length > 0 && (
         <div className="graph-tools">
-          <button onClick={() => setFinding(true)} title="Find a node by name or type (Ctrl+F over the graph)">Find</button>
+          <button onClick={() => setFinding(true)} title="Find a node by name or type (Ctrl+F over the graph)"><ToolLabel icon="find" text="Find" /></button>
           <button onClick={() => {
             const picked = useStore.getState().nodes.filter((n) => n.selected && n.type === 'engine').map((n) => n.id)
             useStore.getState().tidy(picked.length > 1 ? picked : [])
-            if (picked.length < 2) setTimeout(() => rf.fitView({ padding: 0.08, maxZoom: 1, duration: 200 }), 50)
-          }} title="Lay the selected nodes (or all) out in columns along the links (Undo puts them back)">Tidy</button>
+            if (picked.length < 2) setTimeout(() => rf.fitView({ padding: STAGE ? CLEAR : 0.08, maxZoom: 1, duration: 200 }), 50)
+          }} title="Lay the selected nodes (or all) out in columns along the links (Undo puts them back)"><ToolLabel icon="tidy" text="Tidy" /></button>
           <button onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect()
             setMenu({ x: r.left, y: r.bottom + 4, entries: viewMenu() })
-          }} title="How cards and wires are drawn: simple cards when zoomed out, highlight the selected node's wires, shared and long wires as labels">View</button>
+          }} title="How cards and wires are drawn: simple cards when zoomed out, highlight the selected node's wires, shared and long wires as labels"><ToolLabel icon="sliders" text="View" /></button>
         </div>
       )}
       {palette && (

@@ -1,0 +1,23 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Pairs of strands over pairs. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "basket weave",
+        "spacing": 5.0,
+        "height": 1.0,
+        "gaps": "closed"
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

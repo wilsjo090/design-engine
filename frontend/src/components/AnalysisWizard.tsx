@@ -5,7 +5,7 @@ import { loadFaces, startOptimize, stopRun } from '../api'
 import { useStore } from '../store'
 import type { GraphEdit, NodeSpec } from '../types'
 import { isLink, parseFaceKeys, resolveFaces, unitOf } from '../types'
-import { meshAndExport } from '../viewActions'
+import { hideCovers, meshAndExport } from '../viewActions'
 import { closeOtherWizards, registerWizard } from '../wizards'
 import { useBrowser } from './FileBrowser'
 import { ChoiceInput, NumberInput } from './PortInputs'
@@ -202,8 +202,9 @@ function PartStep() {
       add: [
         ...(pick ? [{ key: 'pick', type: 'input.pick_body', inputs: { index: body }, near: chosen }] : []),
         { key: 'fixed', type: 'sim.fixed', inputs: { faces: '' }, near: part },
-        { key: 'material', type: 'sim.material', inputs: { preset: 'PLA' }, near: 'fixed' },
-        { key: 'result', type: g.type, inputs: g.inputs, near: 'fixed', place: 'after' },
+        { key: 'material', type: 'sim.material', inputs: { preset: 'PLA' }, near: 'fixed', place: 'below' },
+        // (a column is left for the loads, between the supports and what uses them)
+        { key: 'result', type: g.type, inputs: g.inputs, near: 'fixed', skip: 1 },
       ],
       links: [
         ...(pick ? [{ from: chosen, port, to: 'pick', input: 'bodies' }] : []),
@@ -322,6 +323,7 @@ function removeLoad(made: Made, id: string) {
 function LoadCard({ made, id, index }: { made: Made; id: string; index: number }) {
   const kind = useStore((s) => String(valueOf(s, id, 'kind') ?? 'force'))
   const selected = useStore((s) => !!nodeOf(s, id)?.selected)
+  const warnings = useStore((s) => s.status[id]?.warnings)
   return (
     <div className={`wiz-load ${selected ? 'on' : ''}`}>
       <div className="wiz-row">
@@ -337,7 +339,8 @@ function LoadCard({ made, id, index }: { made: Made; id: string; index: number }
         <Field node={id} port="amount" />
       </div>
       {kind !== 'pressure' && <Row node={id} port="direction" label={kind === 'torque' ? 'Axis' : 'Direction'} />}
-      <div className="muted small">{LOAD_HINTS[kind]}</div>
+      {warnings?.length ? warnings.map(([text], i) => <div className="small wiz-warning" key={i}>{text}</div>)
+        : <div className="muted small">{LOAD_HINTS[kind]}</div>}
     </div>
   )
 }
@@ -411,7 +414,7 @@ function SettingsStep({ made }: { made: Made }) {
 function start(made: Made) {
   const st = useStore.getState()
   st.setPicking(null)
-  if (st.visible.includes(made.space)) st.toggleVisible(made.space)
+  hideCovers(made.space, made.result, true)
   st.focusNode(made.result)   // (a selected load would show its aiming arrow over the result)
   if (GOALS[made.goal].run === 'Optimize') startOptimize(made.result)
   else if (!useStore.getState().visible.includes(made.result)) useStore.getState().toggleVisible(made.result)
@@ -420,8 +423,11 @@ function start(made: Made) {
 function RunStep({ made }: { made: Made }) {
   const status = useStore((s) => s.status[made.result])
   const optimizing = useStore((s) => !!s.run?.running && s.run.mode === 'optimize' && s.status[made.result]?.state === 'running')
-  const running = optimizing || status?.state === 'running'
+  // (after an optimization the node runs again for its result and for finer views: not optimizing any more)
+  const running = optimizing || (made.goal === 'static' && status?.state === 'running')
   const stopping = useStore((s) => !!s.run?.stopping)
+  const starting = useStore((s) => s.starting === made.result)
+  const busy = useStore((s) => !!s.run?.running || !!s.run?.next)
   const done = !!status?.note && !status.note.startsWith('not optimized')
   const progress = status?.progress
   const { run } = GOALS[made.goal]
@@ -471,8 +477,16 @@ function RunStep({ made }: { made: Made }) {
         </>
       ) : (
         <>
-          <div className="muted">Starting…</div>
-          <div className="wiz-buttons"><button className="primary" onClick={() => start(made)}>{run}</button></div>
+          <div className="muted">{starting ? 'Starting…' : busy ? 'Getting the result ready…' : 'Nothing computed yet.'}</div>
+          {!starting && busy && progress && (
+            <div className="progress"><div style={{ width: `${(100 * progress[0]) / progress[1]}%` }} /></div>
+          )}
+          {!starting && !busy && (
+            <div className="wiz-buttons">
+              <button className="small-btn" onClick={() => go(SETTINGS)}>‹ Settings</button>
+              <button className="primary" onClick={() => start(made)}>{run}</button>
+            </div>
+          )}
         </>
       )}
     </>

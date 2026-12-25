@@ -490,6 +490,48 @@ def test_holes_keep_clear_of_a_cut_out():
     assert _outline_gaps(holes, (30, 20), 8.7).min() >= 1.5 - 0.02
 
 
+def test_the_layout_starts_where_the_most_shapes_fit_whole(plate):
+    # until 2026-12-25 the start was chosen by the shapes' width: these upright slots stood in two rows 17.5 mm
+    # apart (12 + 8 - 2.5), whose middles are 6.25 mm from the edges and whose ends 0.25 mm, so none was left
+    top = [top_face(plate)]
+    slots = H.place(plate, top, P2.Shape("slot", 2.5, 12.0, rotation=90.0), "grid", 8.0, align="x", margin=4.0)
+    assert len(slots) == 4 and np.allclose(slots.centre[:, 1], 15.0)
+    assert np.allclose(np.sort(slots.centre[:, 0]), [8, 16, 24, 32])
+    # turned by Alternate, smaller by Size scale, leaning, Voronoi cells, a half morphed shape: never fewer than
+    # from any other start
+    part = mesh_of(_cut(_box(0, 0, 0, 70, 50, 3), _box(30, 22, -1, 60, 60, 6)))
+    slot, dot = P2.Shape("slot", 3.0, 11.0, rotation=30.0), P2.Shape("round", 3.0)
+    for shape, spacing, more in ((slot, 5.0, dict(alternate="checker 90")), (slot, 9.0, dict(size_scale=0.6)),
+                                 (slot, 7.0, dict(tilt=30.0)), (P2.Shape("voronoi", 1.0), 9.0, {}),
+                                 (dot, 6.0, dict(morph_to=slot, morph=0.5)), (slot, 6.0, dict(randomness=0.2))):
+        best = H._start
+        try:
+            count = []
+            for start in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                H._start = lambda sheet, corners, good, box, layout, sx, sy, *rest, **k: (
+                    (box[0] + box[2] + start[0] * sx) / 2, (box[1] + box[3] + start[1] * sy) / 2)
+                count.append(len(H.place(part, [top_face(part)], shape, "staggered", spacing, align="x", **more)))
+        finally:
+            H._start = best
+        found = len(H.place(part, [top_face(part)], shape, "staggered", spacing, align="x", **more))
+        assert found == max(count) and min(count) < max(count), (shape.kind, more, found, count)
+
+
+def test_the_start_with_fields(plate):
+    top, slot = [top_face(plate)], P2.Shape("slot", 2.5, 12.0, rotation=90.0)
+    # a field may turn the slots any way, or make them smaller: then what fits is only known at each centre
+    turned = H.place(plate, top, slot, "grid", 8.0, align="x", margin=4.0, rotation=F.X * 0.0)
+    assert len(turned) and np.allclose(turned.centre[:, 1], 15.0)
+    small = H.place(plate, top, P2.Shape("slot", 5.0, 40.0), "grid", 8.0, align="x", margin=2.0,
+                    size_scale=F.X * 0.0 + 0.3)
+    assert len(small)                                                # (none fits at its full size)
+    # a tube's seam is no border: its rows keep every slot round it
+    tube = mesh_of(_cut(_cylinder(0, 0, 0, 15, 30), _cylinder(0, 0, -1, 12, 32)))
+    outer = face_where(tube, lambda c, n: np.hypot(c[:, 0], c[:, 1]) > 14.9)
+    around = H.place(tube, [outer], P2.Shape("slot", 3.0, 14.0, rotation=90.0), "grid", 6.0, align="x", margin=6.0)
+    assert len(around) == round(2 * np.pi * 15 / 6) and np.allclose(around.centre[:, 2], 15.0, atol=1e-6)
+
+
 def _outline_gaps(holes, centre, radius):
     points = holes.outlines(np.arange(len(holes)), 256)
     return np.hypot(points[..., 0] - centre[0], points[..., 1] - centre[1]).min(axis=1) - radius

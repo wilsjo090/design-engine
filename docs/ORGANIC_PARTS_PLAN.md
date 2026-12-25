@@ -132,6 +132,13 @@ What this cannot give yet: flat web sides, the fillet into the plate, and round 
   size and form better) *Bar form: follow*, the default: a bar runs along its member's own curve and is as wide
   as the member along it. `recipes/topo_hanger.json` uses it: 4% lighter and 10% less stiff than the optimized
   shape, where straight 7 mm bars were 25% and 60%. FINDINGS, "Bars that follow their members".
+- **Folded bars** (2026-12-24, the user: the joints are what looks rough; then "build it in to the editor"):
+  *Joints: folded*, for parts of thin walls (a hollow CAD body, or Walls). No joints any more: the bars and the
+  rings round the holes are one outline cut out of the walls and folded round their corners like sheet metal, with
+  arcs in the openings' corners and Edges as their bevel. `engine/fea/folded.py`, `tests/test_folded.py`. Optimize
+  also sizes the bars by the part's own stress at the optimized shape's weight. This is the closest to the
+  reference so far; `recipes/topo_hanger.json` still has the older joints (choose *folded*, Bar size 0). FINDINGS,
+  "Folded bars in the editor", with measurements on five parts; `docs/organic_parts/folded_bars.png`.
 - Step 5 (planar frames): not started, and after the remark above not on the way to the reference. What is left of
   the reference's look: five openings where it has eight
   (the loads decide), a Keep plate's lower edge over an opening stays sharp, waves longer than about 8 elements on

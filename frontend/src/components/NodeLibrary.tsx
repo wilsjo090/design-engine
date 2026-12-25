@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useReactFlow } from '@xyflow/react'
 import { api } from '../api'
-import { clearSpot, useStore } from '../store'
+import { useStore } from '../store'
+import { STAGE } from '../look'
+import { Icon } from './Icon'
 import type { NodeSpec, PortSpec } from '../types'
 import { CATEGORY_COLORS, GROUP_PREFIX, TYPE_COLORS } from '../types'
 
@@ -81,26 +83,19 @@ function presetEntry(p: PresetInfo): Entry {
   }
 }
 
-/** A position for a new node: `at`, moved down until it overlaps no card already there (it only stepped
- *  aside from a card whose corner was within 30 px, and so landed on top of the others). */
-function freeSpot(at: { x: number; y: number }) {
-  return clearSpot(at, useStore.getState().nodes)
-}
-
 /** Add what a library tile stands for (a node type id, or "preset:<name>") with its corner at `at`
  *  (graph coordinates), and flash it. Used by clicks on a tile and by drops on the canvas. */
 export async function addFromLibrary(payload: string, at: { x: number; y: number }) {
   const s = useStore.getState()
-  const spot = freeSpot(at)
   if (!payload.startsWith(PRESET_PREFIX)) {
     if (!s.specs[payload]) return
-    s.flashNodes([s.addNode(payload, spot)])
+    s.flashNodes([s.addNode(payload, at)])
     return
   }
   const name = payload.slice(PRESET_PREFIX.length)
   try {
     const clip = await api.preset(name)
-    const n = clip ? useStore.getState().pasteClip(clip, spot, false) : 0
+    const n = clip ? useStore.getState().pasteClip(clip, at, false) : 0
     const now = useStore.getState()
     if (n) now.flashNodes(now.nodes.filter((x) => x.selected).map((x) => x.id))
     now.addLog(n ? `Added preset "${name}"` : `Preset "${name}" has no nodes this editor knows`, n ? 'info' : 'error')
@@ -138,7 +133,7 @@ function Tile({ entry, highlighted, onAdd, onHover, onDrag }: {
         e.dataTransfer.effectAllowed = 'copy'
         onDrag()
       }}>
-      <div className="nlib-tile-title">{entry.title}</div>
+      <div className="nlib-tile-title">{STAGE && <Icon name={entry.category} size={15} />}{entry.title}</div>
       {entry.summary && <div className="nlib-tile-doc">{entry.summary}</div>}
       {entry.meta ? <div className="nlib-tile-meta">{entry.meta}</div> : <TypeChips ins={entry.ins} outs={entry.outs} />}
     </div>
@@ -229,7 +224,7 @@ export function NodeLibrary() {
     const el = strip.current
     if (!el) return
     const fit = () => {
-      for (const level of ['0', '1', '2', '3']) {
+      for (const level of ['0', '1', '2', '3', '4']) {
         el.dataset.fit = level
         if (el.scrollWidth <= el.clientWidth + 1) break
       }
@@ -283,7 +278,16 @@ export function NodeLibrary() {
     const canvas = root.current?.closest('.editor-pane')?.querySelector('.react-flow') ?? document.querySelector('.react-flow')
     const r = canvas?.getBoundingClientRect()
     const at = rf.screenToFlowPosition(r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : { x: 400, y: 300 })
-    void addFromLibrary(entry.payload, { x: at.x - CENTRE_SHIFT.x, y: at.y - CENTRE_SHIFT.y })
+    void addFromLibrary(entry.payload, { x: at.x - CENTRE_SHIFT.x, y: at.y - CENTRE_SHIFT.y }).then(() => {
+      // the free spot nearest the middle may lie outside the view: go there
+      const added = useStore.getState().nodes.filter((n) => n.selected)
+      if (!r || !added.length) return
+      const out = added.some((n) => {
+        const p = rf.flowToScreenPosition(n.position)
+        return p.x < r.left || p.y < r.top || p.x + 120 > r.right || p.y + 60 > r.bottom
+      })
+      if (out) setTimeout(() => rf.fitView({ nodes: added.map((n) => ({ id: n.id })), padding: 0.3, maxZoom: rf.getZoom(), duration: 300 }), 60)
+    })
     setPanel(null)
     setQuery('')
     input.current?.blur()
@@ -308,7 +312,7 @@ export function NodeLibrary() {
               title={count(tab) ? `${tab} (${count(tab)})` : tab}
               onClick={() => { setQuery(''); setPanel((p) => (p === tab ? null : tab)) }}
               onMouseEnter={() => setPanel((p) => (p && p !== SEARCH ? tab : p))}>
-              <span className="nlib-glyph">{glyph(tab)}</span>
+              <span className="nlib-glyph">{STAGE ? <Icon name={tab} /> : glyph(tab)}</span>
               <span className="nlib-name">{tab}</span>
               <span className="nlib-count">{count(tab)}</span>
             </button>

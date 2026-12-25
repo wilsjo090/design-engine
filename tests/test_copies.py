@@ -60,6 +60,14 @@ def test_up_and_base_follow_how_the_part_is_drawn(stud):
     assert np.allclose(sorted(np.ptp(C.footprint([stud], *C.frame([stud])[:2]), axis=0)), [4, 6])
 
 
+def test_copies_start_where_the_most_footprints_fit():
+    # 12 x 4 mm bars, 14 mm apart on 120 x 26 mm: two rows of 8 fit by their footprints, one row by the circles
+    # round them (what decided until 2026-12-25)
+    plate, bar = mesh_of(_box(0, 0, 0, 120, 26, 3)), mesh_of(_box(-6, -2, 0, 12, 4, 2))
+    M, _, _ = C.place(plate, [top_face(plate)], [bar], up="z", spacing=14.0, layout="grid", align="x", margin=1.0)
+    assert len(M) == 16 and np.allclose(np.unique(np.round(base_points(M)[:, 1], 6)), [6, 20])
+
+
 def test_copies_stand_on_a_cylinder(stud):
     tube = mesh_of(_round(20, 20, 40))
     M, sizes, lines = C.place(tube, [side_face(tube)], [stud], spacing=8.0, layout="grid")

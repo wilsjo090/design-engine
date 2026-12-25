@@ -12,8 +12,10 @@ import type {
 import { DISPLAYABLE, GROUP_IN, GROUP_PREFIX, QUALITIES, QUALITY_LABEL, SETTING_TYPE, bypassInput, isLink, unitOf } from './types'
 import { LOAD_CASE, caseName, nextCaseName } from './loadCases'
 import {
-  FRAME_COLORS, contents, frameAround, hiddenBy, inFrame, nextFrameId, tidyFrames, type Frames,
+  FRAME_COLORS, contents, frameAround, frameBox, hiddenBy, inFrame, nextFrameId, nodeBox, tidyFrames, type Box, type Frames,
 } from './graphFrames'
+import { closeOtherWizards } from './wizards'
+import { cardSize, dropFor, settle, spotBeside, spotNear, spread, type Pushes } from './cardLayout'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type EngineEvent = Record<string, any>
@@ -320,6 +322,14 @@ function groupsUsed(types: string[], groups: Record<string, GroupDef>) {
   return out
 }
 
+/** The nodes and frames of an undo step, with the cards as big as they are drawn now (a note since then), making
+ *  room for each other. */
+function asDrawn(s: State, to: Snapshot): Pick<State, 'nodes' | 'graphFrames'> {
+  const now = new Map(s.nodes.map((n) => [n.id, n.measured]))
+  const nodes = to.nodes.map((n) => { const m = now.get(n.id); return m?.height ? { ...n, measured: m } : n })
+  return { nodes, graphFrames: to.graphFrames, ...madeRoom(nodes, to.graphFrames, heights(to.nodes, to.graphFrames), !!s.editing) }
+}
+
 /** When the value drag going on (`valueDrag`) began: its changes are one undo step (`remember`). */
 let valueDragStarted = 0
 
@@ -350,30 +360,6 @@ const LIVE_STEPS = 600        // live frames kept per node for Replay (the wall 
 export const CLIENT = Math.random().toString(36).slice(2, 10)
 /** Runs that make no views (a detail adds to one; exports write files, optimizations save their result) */
 const VIEWLESS = ['detail', 'export', 'optimize']
-const COLUMN = 360            // one column of the graph (cards are up to 340 wide: at 320 they touched or overlapped)
-const NEW_W = 260, NEW_H = 240  // a new node's size before React Flow has measured it
-const GAP = 24
-
-interface Box { x: number; y: number; w: number; h: number }
-const nodeBox = (n: EngineNode): Box =>
-  ({ x: n.position.x, y: n.position.y, w: n.measured?.width ?? NEW_W, h: n.measured?.height ?? NEW_H })
-
-/** The first spot for a new node next to `anchor` that overlaps no other node: one column to its
- *  right ('right'), moving down until it is free; or in its row after it ('after'), and when that is
- *  taken (usually by what uses the chain) under the anchor. */
-function freeSpot(anchor: EngineNode | undefined, place: 'right' | 'after', boxes: Box[]) {
-  const hits = (x: number, y: number) => boxes.some((b) =>
-    x < b.x + b.w + GAP && x + NEW_W + GAP > b.x && y < b.y + b.h + GAP && y + NEW_H + GAP > b.y)
-  if (!anchor) return { x: 0, y: boxes.length ? Math.max(...boxes.map((b) => b.y + b.h)) + GAP * 2 : 0 }
-  let x = anchor.position.x + COLUMN
-  let y = anchor.position.y
-  if (place === 'after' && hits(x, y)) {
-    x = anchor.position.x
-    y += nodeBox(anchor).h + GAP
-  }
-  for (let i = 0; i < 400 && hits(x, y); i++) y += 20
-  return { x, y }
-}
 
 /** Nodes that read a file, and the input that names it. */
 const FILE_INPUTS: Record<string, string> = { 'input.import_step': 'path', 'pattern.picture': 'path' }
@@ -396,15 +382,38 @@ export function waitsForFile(s: Pick<State, 'nodes' | 'edges' | 'visible' | 'edi
   return s.visible.every((id) => needs(id, new Set()))
 }
 
-/** `at` moved down until a new node there overlaps none of `nodes` (a node added from the library, a new
- *  group's node: they landed on top of the cards already there). */
-export function clearSpot(at: { x: number; y: number }, nodes: EngineNode[]) {
-  const boxes = nodes.map(nodeBox)
-  const hits = (x: number, y: number) => boxes.some((b) =>
-    x < b.x + b.w + GAP && x + NEW_W + GAP > b.x && y < b.y + b.h + GAP && y + NEW_H + GAP > b.y)
-  let { x, y } = at
-  for (let i = 0; i < 400 && hits(x, y); i++) y += 20
-  return { x, y }
+/** What a new card has to keep clear of: the cards shown and the bars of folded frames; and the frames `near`
+ *  is not in (a card put there would become part of them). */
+function obstacles(nodes: EngineNode[], frames: Frames, near?: string) {
+  const hidden = hiddenBy(frames)
+  return [...nodes.filter((n) => !hidden.has(n.id)).map(nodeBox),
+    ...Object.entries(frames).filter(([id, f]) => !hidden.has(id) && (f.folded || (near && !contents(id, frames, nodes).includes(near))))
+      .map(([, f]) => frameBox(f))]
+}
+
+// --- cards making room for each other (cardLayout.settle) ---------------------------------------
+const pushes: Pushes = new Map()
+let relaxTimer: number | undefined
+
+/** The nodes and frames after cards changed size (`was`: their heights before), or nothing when none moves.
+ *  Not an edit: no undo step, and the recipe does not count as changed. */
+function madeRoom(nodes: EngineNode[], frames: Frames, was: Map<string, number>, editing: boolean): Partial<State> {
+  const moved = settle(nodes, editing ? {} : frames, was, pushes)
+  return moved ? { nodes: moved.nodes, ...(editing ? {} : { graphFrames: moved.frames }) } : {}
+}
+const heights = (nodes: EngineNode[], frames: Frames = {}) => new Map([
+  ...nodes.filter((n) => n.measured?.height).map((n) => [n.id, n.measured!.height!] as const),
+  ...Object.entries(frames).map(([id, f]) => [id, frameBox(f).h] as const)])
+
+/** Cards moved out of the way go back once there is room again: a little later, and not while something runs (a
+ *  card loses its note when its node starts and has it back when it is done, and everything below bounced). */
+function relaxSoon() {
+  window.clearTimeout(relaxTimer)
+  relaxTimer = window.setTimeout(() => {
+    const s = useStore.getState()
+    if (s.run?.running || s.run?.next || s.nodes.some((n) => n.dragging)) { relaxSoon(); return }
+    useStore.setState(madeRoom(s.nodes, s.graphFrames, heights(s.nodes, s.graphFrames), !!s.editing))
+  }, 700)
 }
 
 let variantIds = 0
@@ -464,6 +473,15 @@ function stored<T extends string>(key: string, allowed: readonly T[], fallback: 
   } catch { return fallback }
 }
 const saveSetting = (key: string, value: string) => { try { localStorage.setItem(key, value) } catch { /* ignore */ } }
+
+/** What was typed as a name of a node, a group or a face selection, as the recipe can take it (a-z, 0-9, - and _,
+ *  a letter first): "Övre hål 2" -> Ovre_hal_2. Such names were refused, and one had to start again. '' for nothing. */
+export function asName(text: string) {
+  const name = text.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9_-]+/g, '_')
+  if (!/[A-Za-z0-9]/.test(name)) return ''
+  return /^[A-Za-z_]/.test(name) ? name : `_${name}`
+}
+const NO_NAME = 'Type a name with some letters a-z or digits in it'
 
 export const useStore = create<State>((set, get) => ({
   catalog: null,
@@ -553,6 +571,8 @@ export const useStore = create<State>((set, get) => ({
     const shown = visible.length
       ? visible
       : nodes.filter((n) => n.data.typeId === 'mesh.from_implicit').map((n) => n.id)
+    pushes.clear()
+    closeOtherWizards('')   // (they work on the recipe that closes, and showed the new one's part as theirs)
     set((s) => ({
       nodes, edges, visible: shown, groups, specs, selections: recipe.selections ?? {}, graphFrames: recipe.frames ?? {},
       editing: null, recipePath: path, dirty,
@@ -603,9 +623,26 @@ export const useStore = create<State>((set, get) => ({
         delete views[id]; delete details[id]; delete pieces[id]; delete slices[id]; delete paints[id]; delete markers[id]
         delete frames[id]; delete grounds[id]; delete faceData[id]
       })
+      if (moved) pushes.clear()   // somebody arranges the cards: they stay as they are now
+      let nodes = applyNodeChanges(changes, s.nodes)
+      let graphFrames = s.graphFrames
+      if (changes.some((c) => c.type === 'dimensions')) {   // cards drawn for the first time, or that grew or shrank
+        const was = heights(s.nodes, graphFrames)
+        const now = nodes.filter((n) => n.measured?.height)
+        const own = s.editing ? {} : graphFrames
+        const apart = now.length > 1 && !now.some((n) => was.has(n.id)) ? spread(nodes, own) : null   // just opened
+        if (apart) {
+          nodes = apart.nodes
+          if (!s.editing) graphFrames = apart.frames
+        }
+        const room = madeRoom(nodes, graphFrames, was, !!s.editing)
+        nodes = room.nodes ?? nodes
+        graphFrames = room.graphFrames ?? graphFrames
+        if (now.some((n) => (was.get(n.id) ?? 0) > n.measured!.height!)) relaxSoon()
+      }
       return {
         ...(semantic ? remember(s, 'nodes') : {}),
-        nodes: applyNodeChanges(changes, s.nodes),
+        nodes, graphFrames,
         visible: s.editing ? s.visible : s.visible.filter((id) => !removed.has(id)),
         views,
         details: removed.size ? details : s.details,
@@ -684,7 +721,8 @@ export const useStore = create<State>((set, get) => ({
     const s = get()
     const id = newNodeId(typeId.startsWith(GROUP_PREFIX) ? `group.${typeId.slice(GROUP_PREFIX.length)}` : typeId,
       new Set(s.nodes.map((n) => n.id)))
-    const node: EngineNode = { id, type: 'engine', position, data: { typeId, inputs: {} }, selected: true }
+    const spot = spotNear(position, cardSize(s.specs[typeId]), obstacles(s.nodes, s.editing ? {} : s.graphFrames))
+    const node: EngineNode = { id, type: 'engine', position: spot, data: { typeId, inputs: {} }, selected: true }
     set({
       ...remember(s, 'add'),
       nodes: [...s.nodes.map((n) => ({ ...n, selected: false })), node],
@@ -1044,8 +1082,11 @@ export const useStore = create<State>((set, get) => ({
     }
     const minX = Math.min(...known.map((n) => n.pos[0]))
     const minY = Math.min(...known.map((n) => n.pos[1]))
-    const dx = at ? at.x - minX : 40
-    const dy = at ? at.y - minY : 40
+    // clear of the cards there; without a place, beside their originals (or where the clip's would be)
+    const boxes = known.map((n) => ({ x: n.pos[0] - minX, y: n.pos[1] - minY, ...cardSize(specs[n.type], n.inputs) }))
+    const start = at ?? { x: minX + 40, y: minY + 40 }
+    const down = dropFor(boxes.map((b) => ({ ...b, x: b.x + start.x, y: b.y + start.y })), obstacles(s.nodes, s.editing ? {} : s.graphFrames))
+    const dx = start.x - minX, dy = start.y - minY + down
     const existing = new Set(s.nodes.map((n) => n.id))
     const nodes: EngineNode[] = known.map((n) => ({
       id: idMap[n.id], type: 'engine', selected: true,
@@ -1134,7 +1175,8 @@ export const useStore = create<State>((set, get) => ({
   createGroup: (name) => {
     const s = get()
     if (s.editing) return 'Finish editing the open group first'
-    if (!/^[A-Za-z_][\w-]*$/.test(name)) return 'A group name starts with a letter a-z and has only a-z, 0-9, - and _ (no spaces or å ä ö; e.g. noise_wave)'
+    name = asName(name)
+    if (!name) return NO_NAME
     if (s.groups[name]) return `There is already a group called ${name}`
     const picked = s.nodes.filter((n) => n.selected && n.type === 'engine')
     if (!picked.length) return 'Select the nodes to group first'
@@ -1183,8 +1225,8 @@ export const useStore = create<State>((set, get) => ({
     const xs = picked.map((n) => n.position.x), ys = picked.map((n) => n.position.y)
     const instance: EngineNode = {
       id: instanceId, type: 'engine', selected: true,
-      position: clearSpot({ x: xs.reduce((a, b) => a + b, 0) / xs.length, y: ys.reduce((a, b) => a + b, 0) / ys.length },
-        s.nodes.filter((n) => !ids.has(n.id))),
+      position: spotNear({ x: xs.reduce((a, b) => a + b, 0) / xs.length, y: ys.reduce((a, b) => a + b, 0) / ys.length },
+        cardSize(groupSpec(name, def)), obstacles(s.nodes.filter((n) => !ids.has(n.id)), s.graphFrames)),
       data: {
         typeId: GROUP_PREFIX + name,
         inputs: Object.fromEntries(picked.filter((n) => n.data.typeId === SETTING_TYPE)
@@ -1326,7 +1368,8 @@ export const useStore = create<State>((set, get) => ({
   addGroupPort: (side, name, type) => {
     const s = get()
     if (!s.editing) return 'No group is open'
-    if (!/^[A-Za-z_][\w-]*$/.test(name)) return 'A name starts with a letter a-z and has only a-z, 0-9, - and _ (no spaces or å ä ö)'
+    name = asName(name)
+    if (!name) return NO_NAME
     const def = s.groups[s.editing.name]
     const list = side === 'in' ? def.inputs : def.outputs
     if (list.some((p) => p.name === name) || (side === 'in' && def.nodes[name])) return `${name} is already used`
@@ -1384,13 +1427,16 @@ export const useStore = create<State>((set, get) => ({
     const detail: string[] = []
     const touched = new Set<string>()
 
-    const boxes = nodes.map(nodeBox)
+    const added = new Map<string, Box>()   // (about: not drawn yet, so not measured)
     for (const a of edit.add ?? []) {
       const spec = s.specs[a.type]
       if (!spec) { s.addLog(`${label}: unknown node type ${a.type}`, 'error'); return null }
       const anchor = a.near ? nodes.find((n) => n.id === id(a.near!)) : undefined
-      const position = freeSpot(anchor, a.place ?? 'right', boxes)
-      boxes.push({ x: position.x, y: position.y, w: NEW_W, h: NEW_H })
+      const size = cardSize(spec, a.inputs)
+      const there = nodes.filter((n) => !added.has(n.id))
+      const position = spotBeside(anchor && (added.get(anchor.id) ?? nodeBox(anchor)), a.place ?? 'right', size,
+        [...obstacles(there, s.graphFrames, anchor?.id), ...added.values()], a.skip)
+      added.set(ids[a.key], { ...position, ...size })
       nodes.push({ id: ids[a.key], type: 'engine', position, data: { typeId: a.type, inputs: { ...(a.inputs ?? {}) } } })
       touched.add(ids[a.key])
       detail.push(`+ ${ids[a.key]} (${spec.title})`)
@@ -1476,9 +1522,9 @@ export const useStore = create<State>((set, get) => ({
 
   renameNode: (id, next) => {
     const s = get()
-    next = next.trim()
+    next = asName(next)
     if (next === id) return null
-    if (!/^[A-Za-z_][\w-]*$/.test(next)) return 'A name starts with a letter a-z and has only a-z, 0-9, - and _ (no spaces or å ä ö)'
+    if (!next) return NO_NAME
     if (s.nodes.some((n) => n.id === next) || (s.editing && s.editing.outer.nodes.some((n) => n.id === next))) {
       return `There is already a node called ${next}`
     }
@@ -1609,12 +1655,12 @@ export const useStore = create<State>((set, get) => ({
       if (!f || !!f.folded === fold || s.editing) return {}
       const hide = fold ? inFrame(id, s.graphFrames, s.nodes) : []
       const gone = new Set(hide)
-      return {
-        graphFrames: Object.fromEntries(Object.entries(s.graphFrames).map(([k, g]) => [k,
-          k === id ? { ...g, folded: fold ? hide : undefined } : gone.has(k) && g.selected ? { ...g, selected: undefined } : g])),
-        nodes: s.nodes.map((n) => (gone.has(n.id) && n.selected ? { ...n, selected: false } : n)),
-        dirty: true,
-      }
+      if (fold) relaxSoon()
+      const graphFrames: Frames = Object.fromEntries(Object.entries(s.graphFrames).map(([k, g]) => [k,
+          k === id ? { ...g, folded: fold ? hide : undefined } : gone.has(k) && g.selected ? { ...g, selected: undefined } : g]))
+      const nodes = s.nodes.map((n) => (gone.has(n.id) && n.selected ? { ...n, selected: false } : n))
+      // (what stands where an unfolded frame opens makes room)
+      return { graphFrames, nodes, dirty: true, ...madeRoom(nodes, graphFrames, heights(s.nodes, s.graphFrames), false) }
     }),
 
   removeFrame: (id, withNodes) => {
@@ -1723,11 +1769,11 @@ export const useStore = create<State>((set, get) => ({
     set((s) => {
       const prev = s.past[s.past.length - 1]
       if (!prev) return {}
+      const back = asDrawn(s, prev)
       const current: Snapshot = { nodes: s.nodes, edges: s.edges, visible: s.visible, groups: s.groups,
         selections: s.selections, graphFrames: s.graphFrames, at: Date.now(), kind: 'undo' }
       return {
-        nodes: prev.nodes, edges: prev.edges, visible: prev.visible, groups: prev.groups, selections: prev.selections,
-        graphFrames: prev.graphFrames,
+        ...back, edges: prev.edges, visible: prev.visible, groups: prev.groups, selections: prev.selections,
         specs: specsWith(s.catalog, prev.groups),
         past: s.past.slice(0, -1), future: [...s.future, current],
         dirty: true, graphVersion: s.graphVersion + 1,
@@ -1739,11 +1785,11 @@ export const useStore = create<State>((set, get) => ({
     set((s) => {
       const next = s.future[s.future.length - 1]
       if (!next) return {}
+      const back = asDrawn(s, next)
       const current: Snapshot = { nodes: s.nodes, edges: s.edges, visible: s.visible, groups: s.groups,
         selections: s.selections, graphFrames: s.graphFrames, at: Date.now(), kind: 'redo' }
       return {
-        nodes: next.nodes, edges: next.edges, visible: next.visible, groups: next.groups, selections: next.selections,
-        graphFrames: next.graphFrames,
+        ...back, edges: next.edges, visible: next.visible, groups: next.groups, selections: next.selections,
         specs: specsWith(s.catalog, next.groups),
         future: s.future.slice(0, -1), past: [...s.past, current],
         dirty: true, graphVersion: s.graphVersion + 1,

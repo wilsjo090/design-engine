@@ -2,6 +2,8 @@ import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 're
 import { create } from 'zustand'
 import { api, getJSON, postJSON, startRun, stopRun } from '../api'
 import { useStore } from '../store'
+import { STAGE, changeLook } from '../look'
+import { Icon } from './Icon'
 import { useBrowser } from './FileBrowser'
 import type { Quality, Recipe } from '../types'
 import { QUALITIES, QUALITY_LABEL } from '../types'
@@ -77,12 +79,40 @@ export async function saveRecipe(saveAs = false) {
   }
 }
 
-const confirmDiscard = () => {
+export const confirmDiscard = () => {
   const s = useStore.getState()
   if (!s.dirty) return true
   if (!confirm('Discard unsaved changes?')) return false
   if (mayAutosave(s.recipePath)) api.dropAutosave(s.recipePath)   // (else it holds the changes still offered)
   return true
+}
+
+function newRecipe() {
+  if (!confirmDiscard()) return
+  useStore.getState().loadRecipe(STARTER, null)
+  offerRecovery(null)   // (a new recipe that was never saved)
+}
+
+export async function pickRecipe() {
+  if (!confirmDiscard()) return
+  const p = await useBrowser.getState().open({ mode: 'open', title: 'Open recipe', exts: ['.json'],
+    initial: useStore.getState().recipePath ?? undefined })
+  if (p) openRecipe(p)
+}
+
+/** The other look: the page loads again with it, the open recipe carried over with its unsaved changes. */
+export function switchLook(stage: boolean) {
+  if (stage === STAGE) return
+  const s = useStore.getState()
+  if (useRecovery.getState().offer) {
+    s.addLog('Choose Restore or Discard for the unsaved changes first, then switch the look', 'warning')
+    return
+  }
+  if (s.editing) s.finishGroupEdit()
+  const now = useStore.getState()
+  if (!changeLook({ recipe: now.recipe(), path: now.recipePath, dirty: now.dirty })) {
+    s.addLog('Could not switch the look: this browser keeps no storage for the page', 'error')
+  }
 }
 
 /** Keeps unsaved changes on the server every few seconds, so a crash does not lose them. */
@@ -272,7 +302,85 @@ function MemoryMeter() {
   )
 }
 
-export function Toolbar({ onAddNode }: { onAddNode: () => void }) {
+function Mark() {   // the tool's mark: a part's outline whose lower half is a wave
+  return (
+    <svg className="mark" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden>
+      <path d="M4 12V8a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v4" /><path d="M4 12.500c2.700-2.700 5.300 2.700 8 0s5.300 2.700 8 0M4 18.500c2.700-2.700 5.300 2.700 8 0s5.300 2.700 8 0" />
+    </svg>
+  )
+}
+
+function ToolbarModern({ onAddNode }: { onAddNode: () => void }) {
+  const recipePath = useStore((s) => s.recipePath)
+  const dirty = useStore((s) => s.dirty)
+  const quality = useStore((s) => s.quality)
+  const setQuality = useStore((s) => s.setQuality)
+  const refine = useStore((s) => s.refine)
+  const autoRun = useStore((s) => s.autoRun)
+  const running = useStore((s) => s.run?.running ?? false)
+  const stopping = useStore((s) => !!s.run?.stopping)
+  const [recipes, setRecipes] = useState<{ name: string; path: string }[]>([])
+  const bar = useRef<HTMLDivElement>(null)
+  useToolbarFit(bar)
+  useEffect(() => { api.recipes().then(setRecipes).catch(() => {}) }, [recipePath])
+  const name = recipePath ? recipePath.split(/[\\/]/).pop()!.replace(/\.json$/i, '') : 'untitled'
+  return (
+    <div className="tb2" ref={bar}>
+      <div className="tb2-zone tb2-left">
+        <Mark />
+        <label className="recipe-pick" title={recipePath ?? 'A new recipe, not saved yet'}>
+          <b>{name.replace(/_/g, ' ')}</b>
+          <span className={`saved ${dirty ? 'on' : ''}`} title={dirty ? 'Unsaved changes (kept by the autosave until you save)' : undefined}>{dirty ? 'Unsaved' : 'Saved'}</span>
+          <Icon name="chevron" size={14} />
+          <select value={recipes.find((r) => r.path === recipePath)?.path ?? ''} onChange={(e) => e.target.value && confirmDiscard() && openRecipe(e.target.value)}>
+            {!recipes.some((r) => r.path === recipePath) && <option value="">{name}</option>}
+            {recipes.map((r) => <option key={r.path} value={r.path}>{r.name}</option>)}
+          </select>
+        </label>
+        <span className="tb2-icons">
+          <button title="New recipe" onClick={newRecipe}><Icon name="new" /></button>
+          <button title="Open a recipe file" onClick={pickRecipe}><Icon name="open" /></button>
+          <button title="Save (Ctrl+S)" onClick={() => saveRecipe(false)}><Icon name="save" /></button>
+          <button title="Save as a new file" onClick={() => saveRecipe(true)}><Icon name="saveas" /></button>
+        </span>
+        <button className="tb2-add" title="Add a node (Tab or right-click on the canvas)" onClick={onAddNode}><Icon name="plus" /><span className="tb-label">Node</span></button>
+      </div>
+      <span className="spacer" />
+      <div className="tb2-zone tb2-status"><RunStatus /></div>
+      <QueueButton />
+      <div className="tb2-zone tb2-right">
+        <MemoryMeter />
+        <div className="segmented" title={'Preview resolution. Draft is 4x coarser than the recipe, Medium 2x; Final is ' +
+          'what you export.' + (refine ? ' With Refine: the finest quality the view is refined to.' : '')}>
+          {QUALITIES.map((q: Quality) => (
+            <button key={q} className={quality === q ? 'on' : ''} onClick={() => setQuality(q)}>
+              <span className="tb-long">{QUALITY_LABEL[q]}</span><span className="tb-short">{QUALITY_LABEL[q][0]}</span></button>))}
+        </div>
+        <span className="tb2-toggles">
+          <button className={autoRun ? 'on' : ''} title="Update the preview automatically after every change" onClick={() => useStore.getState().setAutoRun(!autoRun)}>Auto</button>
+          <button className={refine ? 'on' : ''} title={'After a change, show a quick Draft first, then refine the view step by step up to ' +
+            'the chosen quality while nothing changes. Bodies that did not change keep their finer view.'}
+            onClick={() => useStore.getState().setRefine(!refine)}>Refine</button>
+          <GpuToggle />
+        </span>
+        {running
+          ? <button className="tb2-run stop" disabled={stopping} onClick={() => stopRun()}
+              title={stopping ? 'Stopping: the run ends at its next stopping point' : 'Stop what is running now (queued exports still follow)'}>
+              <Icon name="stop" /><span className="tb-label">{stopping ? 'Stopping…' : 'Stop'}</span></button>
+          : <button className="tb2-run" title="Update the preview (Ctrl+Enter)" onClick={() => startRun('preview')}><Icon name="play" /><span className="tb-label">Update</span></button>}
+        <button className="primary" onClick={() => startRun('export')}
+          title="Run at full resolution and write all export files. While something else runs it waits in the queue, and you can keep working.">
+          <Icon name="export" /><span className="tb-label">Export</span></button>
+      </div>
+    </div>
+  )
+}
+
+export function Toolbar(props: { onAddNode: () => void }) {
+  return STAGE ? <ToolbarModern {...props} /> : <ToolbarToday {...props} />
+}
+
+function ToolbarToday({ onAddNode }: { onAddNode: () => void }) {
   const recipePath = useStore((s) => s.recipePath)
   const dirty = useStore((s) => s.dirty)
   const quality = useStore((s) => s.quality)
@@ -301,17 +409,8 @@ export function Toolbar({ onAddNode }: { onAddNode: () => void }) {
           {recipes.map((r) => <option key={r.path} value={r.path}>{r.name}</option>)}
         </select>
         <span className={`dirty ${dirty ? 'on' : ''}`} title={dirty ? 'Unsaved changes (kept by the autosave until you save)' : 'Saved'}>●</span>
-        <button title="New recipe" onClick={() => {
-          if (!confirmDiscard()) return
-          useStore.getState().loadRecipe(STARTER, null)
-          offerRecovery(null)   // (a new recipe that was never saved)
-        }}>New</button>
-        <button title="Open a recipe file" onClick={async () => {
-          if (!confirmDiscard()) return
-          const p = await useBrowser.getState().open({ mode: 'open', title: 'Open recipe', exts: ['.json'],
-            initial: recipePath ?? undefined })
-          if (p) openRecipe(p)
-        }}>Open…</button>
+        <button title="New recipe" onClick={newRecipe}>New</button>
+        <button title="Open a recipe file" onClick={pickRecipe}>Open…</button>
         <button title="Save (Ctrl+S)" onClick={() => saveRecipe(false)}>Save</button>
         <button title="Save as a new file" onClick={() => saveRecipe(true)}>Save as…</button>
       </div>

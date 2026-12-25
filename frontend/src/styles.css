@@ -102,11 +102,11 @@ button.on { background: #3a4a33; border-color: var(--accent); color: #d6f5c3; }
 .editor-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
 
 /* ---------- help for the selected node ---------- */
-.help-panel { position: absolute; top: 10px; right: 10px; width: 300px; max-height: calc(100% - 200px); z-index: 5;
+.help-panel { position: absolute; top: 10px; right: 10px; width: min(300px, 45%); max-height: min(480px, calc(100% - 200px)); z-index: 5;
   display: flex; flex-direction: column; background: rgba(33, 35, 39, 0.96); border: 1px solid var(--border);
   border-top: 3px solid var(--cat); border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
 /* the selected card lies under the panel's usual place: on the left instead (below the graph's buttons) */
-.help-panel.left { right: auto; left: 10px; top: 44px; max-height: calc(100% - 234px); }
+.help-panel.left { right: auto; left: 10px; top: 44px; max-height: min(480px, calc(100% - 234px)); }
 .help-head { display: flex; align-items: baseline; gap: 8px; padding: 8px 10px 6px; border-bottom: 1px solid var(--border); }
 .help-title { font-weight: 600; }
 .help-close { margin-left: auto; padding: 0 6px; background: none; border: none; color: var(--muted); }
@@ -233,6 +233,8 @@ select.value-input { padding: 2px 4px; }
 
 .progress { height: 3px; background: #1e1f23; }
 .progress > div { height: 100%; background: #e3d27a; transition: width 0.2s; }
+/* what a run says wraps in the card's own width: a long note widened the card over the next column */
+.enode-footer, .enode-note, .enode-warning, .enode-message { width: 0; min-width: 100%; box-sizing: border-box; }
 .enode-footer { padding: 3px 10px; font-size: 11px; color: var(--muted); text-align: right; }
 .enode-note { padding: 4px 10px; font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-word; }
 .optimize-row { justify-content: center; }
@@ -281,6 +283,8 @@ select.value-input { padding: 2px 4px; }
 .pick-tile.on, .pick-tile.on:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-2) 22%, var(--input-bg));
   border-color: var(--accent-2); color: #fff; }
 .pic { flex: none; fill: currentColor; fill-opacity: 0.85; }
+.pic image { opacity: 1; }
+.pick-tile .pic:has(image) { width: 48px; height: 48px; }
 .pic .pic-line { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
 .enode-row:has(.pick-grid), .vp-quick-row:has(.pick-grid), .wiz-row:has(.pick-grid) { flex-wrap: wrap; }
 .optimize-btn { flex: 1; padding: 3px 10px; font-weight: 600; border-color: var(--accent); color: var(--accent); }
@@ -315,11 +319,15 @@ select.value-input { padding: 2px 4px; }
 
 /* ---------- log ---------- */
 .log-panel {
-  position: absolute; left: 12px; bottom: 12px; max-width: min(640px, calc(100% - 200px));
+  /* right of the graph's zoom buttons (it lay on them) and left of its map */
+  position: absolute; left: 56px; bottom: 12px; max-width: min(640px, calc(100% - 68px));
   background: rgba(30, 31, 35, 0.92); border: 1px solid var(--border); border-radius: 5px;
   padding: 5px 9px; font-size: 12px; cursor: pointer; z-index: 5;
 }
+.editor-body:has(.react-flow__minimap) > .log-panel { max-width: min(640px, calc(100% - 56px - 230px)); }
+.editor-body:has(.react-flow__minimap[style*="130px"]) > .log-panel { max-width: min(640px, calc(100% - 56px - 160px)); }
 .log-panel.open { max-height: 50%; overflow-y: auto; }
+.log-panel:not(.open) .log-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .log-line { display: flex; gap: 8px; padding: 1px 0; }
 .log-time { color: #6b7078; flex-shrink: 0; }
 .log-text { white-space: pre-wrap; word-break: break-word; }
@@ -329,21 +337,31 @@ select.value-input { padding: 2px 4px; }
 
 /* ---------- viewport ---------- */
 .viewport { position: absolute; inset: 0; outline: none; }
-.viewport-overlay { position: absolute; top: 10px; left: 12px; display: flex; flex-direction: column; gap: 3px; pointer-events: none; }
+/* What lies over the 3D view, as one layout, so nothing lies on top of anything else (they were placed one by one:
+   the legend ran under the tool buttons, and the banner of face picking lay under them with its Done). A banner has a
+   row of its own; the legend shares the next with the tools, which wrap in what it leaves; the messages keep left of
+   the open panels and of the axis gizmo. */
+.viewport-hud { position: absolute; inset: 10px 12px 12px; z-index: 4; display: flex; flex-direction: column; gap: 8px;
+  pointer-events: none; container-type: inline-size; }
+.hud-main { flex: 1 1 0; min-height: 0; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.hud-foot { position: absolute; left: 0; right: 0; bottom: 0; padding-right: 120px; display: flex; flex-wrap: wrap-reverse;
+  align-items: flex-end; gap: 8px 12px; }
+.hud-main:has(.tool-panel) + .hud-foot { padding-right: 342px; }
+.viewport-overlay { flex: 0 1 auto; min-width: 0; max-width: 44%; max-height: 100%; overflow: hidden;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; pointer-events: none; }
 .viewport-hint { color: var(--muted); }
-.legend-row { display: flex; align-items: center; gap: 7px; font-size: 12px; background: rgba(27, 28, 31, 0.6); padding: 2px 8px 2px 6px; border-radius: 4px; }
-.legend-swatch { width: 10px; height: 10px; border-radius: 2px; }
-.legend-name { color: #e8eaed; }
-.legend-info { color: var(--muted); }
+.legend-row { max-width: 100%; display: flex; align-items: center; gap: 7px; font-size: 12px; background: rgba(27, 28, 31, 0.6); padding: 2px 8px 2px 6px; border-radius: 4px; }
+.legend-swatch { flex: none; width: 10px; height: 10px; border-radius: 2px; }
+.legend-name { min-width: 3em; color: #e8eaed; overflow: hidden; text-overflow: ellipsis; }
+.legend-info { flex: 0 1000 auto; min-width: 0; color: var(--muted); }   /* (it wraps before the name is cut) */
 /* View ▸ View timing: the last views' timing lines (viewTiming.tsx) */
 .view-timing { margin-top: 4px; max-width: min(900px, 62vw); background: rgba(27, 28, 31, 0.78); padding: 3px 8px;
   border-radius: 4px; font: 11px/1.45 ui-monospace, Consolas, monospace; color: #cfd3da; white-space: pre-wrap; }
 .view-timing .muted { color: var(--muted); }
 /* the tool buttons, and the tool panels under them: the buttons wrap onto a second row in a narrow view */
-.viewport-side { position: absolute; top: 10px; right: 12px; left: max(12px, 30%); display: flex; flex-direction: column;
-  align-items: flex-end; gap: 8px; pointer-events: none; z-index: 4; max-height: calc(100% - 20px); }
-.viewport-side > * { pointer-events: auto; }
-.viewport-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.viewport-side { flex: 1 1 0; min-width: 0; max-height: 100%; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.viewport-tools > *, .tool-panels > *, .hud-foot > .slice-panel { pointer-events: auto; }
+.viewport-tools { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 /* a button with its options beside it (Edges ▾: how CAD bodies are drawn) */
 .split-btn { display: inline-flex; }
 .split-btn > button:first-child { border-radius: 4px 0 0 4px; }
@@ -356,18 +374,19 @@ select.value-input { padding: 2px 4px; }
 .look-swatch:hover:not(:disabled) { border-color: #fff; }
 .look-swatch.on { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px var(--accent-2); }
 .look-note { color: var(--muted); line-height: 1.35; }
-.gizmo-hint { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); max-width: 70%;
+.gizmo-hint { max-width: 100%;
   background: rgba(27, 28, 31, 0.85); border: 1px solid #ffc93c; border-radius: 6px; padding: 4px 10px;
   font-size: 12px; color: #e8eaed; pointer-events: none; }
 .gizmo-hint b { color: #ffc93c; font-weight: 600; }
 .gizmo-label { background: rgba(27, 28, 31, 0.9); border: 1px solid #ffc93c; border-radius: 4px; padding: 1px 6px;
   font-size: 12px; color: #ffe9a8; white-space: nowrap; transform: translateY(-22px); font-variant-numeric: tabular-nums; }
 .gizmo-label.gizmo-label-below { transform: translateY(24px); }
-.pick-banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); max-width: 70%;
+.pick-banner { flex: none; align-self: center; max-width: 100%; pointer-events: auto;
   background: rgba(27, 28, 31, 0.88); border: 1px solid #4ea3f5; border-radius: 6px; padding: 6px 12px;
   font-size: 12px; color: #e8eaed; display: flex; gap: 10px; align-items: center; }
 .pick-banner b { color: #4ea3f5; font-weight: 600; }
-.pick-banner .muted { color: var(--muted); }
+.pick-banner .muted { min-width: 0; color: var(--muted); }
+.pick-banner button { flex: none; white-space: nowrap; }
 .pick-banner .warn { color: #e5534b; }
 .pick-btn.on { border-color: #4ea3f5; color: #4ea3f5; }
 
@@ -392,11 +411,13 @@ select.value-input { padding: 2px 4px; }
 
 /* ---------- field slice panel ---------- */
 .slice-panel {
-  position: absolute; left: 12px; bottom: 12px; width: min(440px, calc(100% - 150px));
+  flex: 0 1 440px; min-width: min(300px, 100%);
   background: rgba(30, 31, 35, 0.92); border: 1px solid var(--border); border-radius: 6px;
   padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px;
 }
 .slice-row { display: flex; align-items: center; gap: 8px; }
+.slice-panel .slice-row { flex-wrap: wrap; }
+.slice-panel .slice-row:has(input) { flex-wrap: nowrap; }
 .slice-title { flex: 1; color: var(--muted); }
 .slice-title b { color: var(--text); font-weight: 600; }
 .slice-label { color: var(--muted); width: 26px; }
@@ -450,7 +471,9 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
 .palette-del:hover { color: var(--danger); }
 
 /* ---------- viewport tool panels (section, print check) ---------- */
-.tool-panels { display: flex; flex-direction: column; gap: 8px; width: min(330px, 100%); min-height: 0; overflow-x: hidden; overflow-y: auto; }
+.tool-panels { display: flex; flex-direction: column; gap: 8px; width: min(330px, 100%); min-height: 0; overflow-x: hidden; overflow-y: auto;
+  scrollbar-width: thin; scrollbar-color: #4a4e57 transparent; }
+.tool-panels:has(.tool-panel) { pointer-events: auto; }
 .tool-panel { background: rgba(30, 31, 35, 0.94); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
   display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .tool-panel select { background: var(--input-bg); border: 1px solid var(--border); border-radius: 4px; padding: 2px 4px; flex: 1; min-width: 0; }
@@ -499,12 +522,15 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
 .wiz-field { display: contents; }
 .wiz-buttons { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
 .wiz-buttons .primary { min-width: 84px; }
+/* (Back and Next stay in view while a long step is scrolled) */
+.wizard > .wiz-buttons:last-child { position: sticky; bottom: 0; z-index: 1; margin: 2px -10px -8px; padding: 6px 10px 8px; background: #1e1f23;
+  border-radius: 0 0 6px 6px; }
 .wiz-load { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; }
 .wiz-load.on { border-color: #e5c07b; }
 .wiz-note { white-space: pre-wrap; word-break: break-word; color: var(--text); }
 /* the texture wizard's choice of texture: three to a row */
 .tex-kinds { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
-.tex-kinds > button { padding: 3px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tex-kinds > button { padding: 3px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wiz-buttons.wrap { flex-wrap: wrap; }
 /* the lattice wizard's weight of the filled part */
 .lat-amount { padding: 4px 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.05); font-variant-numeric: tabular-nums; }
@@ -533,11 +559,10 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
 .variant-name:hover, .variant-name:focus { border-color: var(--border); outline: none; background: var(--input-bg); }
 
 /* ---------- recovery and queue ---------- */
-.recovery-banner { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex;
-  align-items: center; gap: 10px; padding: 8px 12px; border-radius: 6px; background: #2c2a1f; border: 1px solid #e3b341;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); font-size: 13px; }
+.recovery-banner { flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 6px 12px;
+  background: #2c2a1f; border-bottom: 1px solid #e3b341; font-size: 13px; }
 .recovery-banner b { color: #ffd77a; }
-.recovery-banner.engine-elsewhere { top: 104px; }   /* (below a recovery banner, when both show) */
+.recovery-banner button { flex: none; }
 .queue { position: relative; }
 .queue-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; min-width: 260px; padding: 6px;
   background: var(--panel); border: 1px solid #50545c; border-radius: 6px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
@@ -563,24 +588,27 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
 .vp-menu-sep { height: 1px; margin: 4px 0; background: var(--border); }
 
 .vp-toast {
-  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 30; pointer-events: auto;
-  display: flex; align-items: center; gap: 6px; max-width: calc(100% - 32px); padding: 5px 6px 5px 14px;
+  pointer-events: auto;
+  display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 6px 5px 14px;
   background: var(--panel); border: 1px solid #50545c; border-radius: 18px; font-size: 12px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); animation: vp-toast-in 0.15s ease-out;
 }
-@keyframes vp-toast-in {
-  from { opacity: 0; transform: translate(-50%, 8px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
-}
+@keyframes vp-toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 /* the load arrow's hint and the toast share the bottom centre, the toast on top (a new Load is
    selected, so its hint shows at once) */
-.viewport-bottom { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 30;
-  display: flex; flex-direction: column-reverse; align-items: center; gap: 8px; max-width: 70%; pointer-events: none; }
-.viewport-bottom > .gizmo-hint, .viewport-bottom > .vp-toast { position: static; transform: none; max-width: 100%; }
-.viewport-bottom > .vp-toast { animation-name: vp-toast-rise; }
-@keyframes vp-toast-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
-.vp-toast-text { min-width: 0; margin-right: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vp-toast .vp-toast-btn { padding: 2px 9px; background: none; border: none; border-radius: 12px; color: var(--accent-2); font-weight: 600; }
+.viewport-bottom { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column-reverse; align-items: center; gap: 8px; }
+.viewport-bottom:empty { display: none; }
+/* a narrow view: the tools, the legend and the panels one below the other, the messages under them */
+@container (max-width: 600px) {
+  .hud-main { flex-direction: column; justify-content: flex-start; gap: 8px; }
+  .viewport-side { display: contents; }
+  .viewport-tools { order: 1; align-self: flex-end; }
+  .viewport-overlay { order: 2; flex: none; max-width: 100%; max-height: 30%; }
+  .tool-panels { order: 3; align-self: flex-end; }
+  .hud-foot, .hud-main:has(.tool-panel) + .hud-foot { position: static; flex: none; padding-right: 120px; }
+}
+.vp-toast-text { min-width: 0; margin-right: 4px; overflow: hidden; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.vp-toast .vp-toast-btn { flex: none; padding: 2px 9px; background: none; border: none; border-radius: 12px; color: var(--accent-2); font-weight: 600; }
 .vp-toast .vp-toast-btn:hover:not(:disabled) { background: #34383f; border: none; }
 .vp-toast .vp-toast-close { padding: 0 8px; color: var(--muted); font-size: 15px; font-weight: 400; }
 .vp-toast .vp-toast-close:hover:not(:disabled) { color: var(--text); }
@@ -610,7 +638,8 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; user-select: no
 .vp-quick-head { padding: 0 12px 6px; color: #eef0f2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .vp-quick-title { font-size: 11px; color: var(--muted); }
 .vp-quick-row { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 12px; color: #eef0f2; }
-.vp-quick-label { flex: none; width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vp-quick-label { flex: none; width: 96px; line-height: 1.2; overflow-wrap: anywhere; }
+.vp-quick-head.grab { cursor: move; touch-action: none; user-select: none; }
 .vp-quick-field {
   flex: 1; min-width: 0; height: 24px; padding: 2px 6px;
   background: var(--input-bg); border: 1px solid #44474e; border-radius: 3px; color: var(--text);
@@ -638,7 +667,7 @@ select.vp-quick-field { padding: 2px 4px; }
 .setting-row { gap: 6px; }
 .setting-name {
   flex: 0 0 96px; min-width: 0; padding: 0; text-align: left; background: none; border: none;
-  color: #cfd3d8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px;
+  color: #cfd3d8; overflow: hidden; white-space: normal; overflow-wrap: anywhere; line-height: 1.25; font-size: 12px;
 }
 .setting-name:hover:not(:disabled) { background: none; border: none; color: var(--accent); }
 .setting-value { flex: 0 0 64px; height: 22px; font-variant-numeric: tabular-nums; }
@@ -673,13 +702,13 @@ select.vp-quick-field { padding: 2px 4px; }
    selects, its inputs take no clicks, and only wired ports keep their dots ---------- */
 .enode-far { display: none; }
 .editor[data-far] .enode-far { position: absolute; inset: 0; z-index: 1; display: flex; flex-direction: column;
-  justify-content: center; gap: 4px; padding: 6px 12px; overflow: hidden; container-type: size;
+  justify-content: center; gap: 2px; padding: 3px 12px; overflow: hidden; container-type: size;
   border-radius: 0 5px 5px 0; background: color-mix(in srgb, var(--cat) 22%, var(--node)); }
-.enode-far-title { font-weight: 700; color: #f1f2f4; line-height: 1.1; overflow-wrap: anywhere; overflow: hidden;
-  font-size: min(calc(13px / var(--zoom)), 13cqw, 36cqh);
+.enode-far-title { font-weight: 700; color: #f1f2f4; line-height: 1.15; padding-bottom: 0.1em; overflow-wrap: anywhere; overflow: hidden;
+  font-size: min(calc(13px / var(--zoom)), 12cqw, 30cqh);   /* (two lines and the id fit a card of one input) */
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
-.enode-far-sub { display: flex; align-items: center; gap: 0.4em; min-width: 0; color: var(--accent); font-style: italic;
-  font-size: min(calc(10px / var(--zoom)), 9cqw, 22cqh); white-space: nowrap; }
+.enode-far-sub { flex: none; display: flex; align-items: center; gap: 0.4em; min-width: 0; color: var(--accent); font-style: italic;
+  font-size: min(calc(10px / var(--zoom)), 9cqw, 18cqh); white-space: nowrap; }
 .enode-far-sub > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .enode-far-sub .status-dot { width: 0.6em; height: 0.6em; }
 .editor[data-far] .react-flow__node-engine .react-flow__handle { z-index: 2; }
@@ -725,16 +754,19 @@ select.vp-quick-field { padding: 2px 4px; }
 .nlib-glyph { width: 14px; text-align: center; font-size: 14px; line-height: 1; color: var(--cat);
   font-family: 'Segoe UI Symbol', 'Segoe UI', system-ui, sans-serif; }
 .nlib-count { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-/* narrow pane: data-fit is set by the component: 1 = no counts, 2 = glyph and count, 3 = glyphs only */
-.nlib-tabs[data-fit='1'] .nlib-count, .nlib-tabs[data-fit='3'] .nlib-count { display: none; }
-.nlib-tabs[data-fit='2'] .nlib-name, .nlib-tabs[data-fit='3'] .nlib-name { display: none; }
+/* narrow pane: data-fit is set by the component: 1 = no counts, 2 = names only (they say more than the glyphs),
+   3 = glyph and count, 4 = glyphs only */
+.nlib-tabs:is([data-fit='1'], [data-fit='2'], [data-fit='4']) .nlib-count { display: none; }
+.nlib-tabs[data-fit='2'] .nlib-glyph { display: none; }
+.nlib-tabs:is([data-fit='3'], [data-fit='4']) .nlib-name { display: none; }
+.nlib-tabs[data-fit='2'] .nlib-tab { padding: 0 6px; }
 .nlib-tabs[data-fit='1'] .nlib-tab { padding: 0 7px; }
-.nlib-tabs[data-fit='2'] .nlib-tab, .nlib-tabs[data-fit='3'] .nlib-tab { gap: 4px; padding: 0 7px; }
+.nlib-tabs:is([data-fit='3'], [data-fit='4']) .nlib-tab { gap: 4px; padding: 0 7px; }
 .nlib-tab.nlib-all { border-right: 1px solid #3a3d44; }
 
 /* the field keeps its place in the row; focused, it grows to the left over the last tabs */
 .nlib-search { position: relative; flex: none; width: 160px; margin: 5px 6px 5px 4px; }
-@container (max-width: 520px) { .nlib-search { width: 100px; } }
+@container (max-width: 760px) { .nlib-search { width: 104px; } }   /* (the tabs keep their names longer) */
 .nlib-search input {
   position: absolute; top: 0; right: 0; bottom: 0; z-index: 1; width: 100%; padding: 0 8px; font-size: 12.5px;
   background: var(--input-bg); border: 1px solid var(--border); border-radius: 4px; outline: none;

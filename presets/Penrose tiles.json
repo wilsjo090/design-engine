@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Two rhombs that fill the face without ever repeating. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it. Every Seed gives another one.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "Penrose tiles",
+        "spacing": 9.0,
+        "height": 1.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

@@ -784,6 +784,21 @@ def test_the_nodes_analyse_a_part_and_report(beam_step, beam):
     assert set(load_markers[0]["faces"]) == {_face_id(beam, 0, 100.0)}
 
 
+def test_a_load_whose_pushes_cancel_says_so(beam_step, beam):
+    """into the face on faces that look opposite ways (or all round a hole) is no force at all."""
+    from engine.graph import Evaluator, Graph
+    recipe = _recipe(beam_step, beam)
+    tip, sides = str(_face_id(beam, 0, 100.0)), [_face_id(beam, 1, 0.0), _face_id(beam, 1, 10.0)]
+    for faces, direction, warns in ((f"{sides[0]}, {sides[1]}", "into the face", True), (tip, "into the face", False),
+                                    (f"{sides[0]}, {sides[1]}", "-Z", False), ("", "into the face", False)):
+        recipe["nodes"]["load"]["inputs"].update(faces=faces, direction=direction)
+        events = []
+        Evaluator(Graph.from_dict(recipe), workers=1, log=None, on_event=events.append).run(["load"])
+        said = [e["text"] for e in events if e["type"] == "message" and e.get("level") == "warning"]
+        assert bool(said) == warns, (faces, direction, said)
+        assert not warns or "adds up to no force" in said[0]
+
+
 def test_settings_are_checked_and_notes_said_once(beam_step, beam):
     from pathlib import Path
     from engine.fea.materials import custom

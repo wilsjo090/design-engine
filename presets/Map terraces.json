@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Hills in flat steps, as a map's height lines. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it. Every Seed gives another one.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "terraces",
+        "spacing": 5.0,
+        "height": 4.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

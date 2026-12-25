@@ -1,26 +1,31 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { Handle, Position, type NodeProps } from '@xyflow/react'
+import { createPortal } from 'react-dom'
+import { Handle, Position, useUpdateNodeInternals, type NodeProps } from '@xyflow/react'
 import { useShallow } from 'zustand/react/shallow'
 import { api, startOptimize, stopRun } from '../api'
 import { LOAD_CASE, loadCases } from '../loadCases'
-import { isFieldNode, useStore } from '../store'
+import { asName, isFieldNode, useStore } from '../store'
 import { useBrowser } from './FileBrowser'
 import { PIPE, PLACE_PORTS } from './Guides'
 import { BodyChip, BodyPick, FontPick, IntSwitch, SeedInput } from './PickLists'
 import { ChoiceInput, NumberInput, ScrubLabel, Vec3Input, fmt, isVec3, parseVec3 } from './PortInputs'
-import type { EngineNode, PortSpec } from '../types'
+import type { EngineNode, NodeSpec, NodeStatus, PortSpec } from '../types'
+import { fitting, isMissing, isWirePort, useLink } from '../linking'
 import {
   CATEGORY_COLORS, DISPLAYABLE, GROUP_PREFIX, SETTING_TYPE, TYPE_COLORS, changedFromDefault, parseFaceKeys, portApplies,
   resolveFaces, unitOf,
 } from '../types'
+import { STAGE } from '../look'
+import { Icon } from './Icon'
+import { QUICK_INPUTS } from './QuickEdit'
 import { hoverWires, pickUpWire, useWires, wireLabels } from '../wires'
 
 /** 0.6000000238 -> "0.6", 3.14159 -> "3.14" */
 const fmtNum = (v: number) => String(Number(v.toPrecision(3)))
-const fmtRange = ([lo, hi]: [number, number]) => (lo === hi ? fmtNum(lo) : `${fmtNum(lo)} … ${fmtNum(hi)}`)
+export const fmtRange = ([lo, hi]: [number, number]) => (lo === hi ? fmtNum(lo) : `${fmtNum(lo)} … ${fmtNum(hi)}`)
 
 /** Remap with Auto on ignores its typed From Low / From High */
-const ignoredByAuto = (data: EngineNode['data'], port: string) =>
+export const ignoredByAuto = (data: EngineNode['data'], port: string) =>
   data.typeId === 'math.remap' && data.inputs.auto === 'yes' && (port === 'from_low' || port === 'from_high')
 
 const NUMERIC = ['number', 'scalar', 'int']
@@ -65,14 +70,15 @@ function FacesInput({ nodeId, value, onCommit }: { nodeId: string; value: unknow
   const leaveOut = useStore((s) => s.nodes.find((n) => n.id === nodeId)?.data.inputs.apply === 'all other faces')
   const [menu, setMenu] = useState(false)
   const keys = parseFaceKeys(resolveFaces(value, selections))
-  const saveAs = () => {
-    const name = prompt('Name for these faces (e.g. top, rim). Other Face Masks can then use the name, and picking ' +
-      'with the name chosen updates it everywhere.')?.trim()
-    if (!name) return
-    if (!/^[A-Za-z_][\w-]*$/.test(name)) { alert('A name starts with a letter and has no spaces.'); return }
-    saveSelection(name, keys.join(', '))
-    onCommit(name)
+  const saveAs = (at: { clientX: number; clientY: number }) => {
     setMenu(false)
+    // (the editor's own name box, as for frames and groups)
+    useStore.getState().setPrompt({ x: at.clientX, y: at.clientY, label: 'Name for these faces', value: '', done: (typed) => {
+      const name = asName(typed)
+      if (!name) return
+      saveSelection(name, keys.join(', '))
+      onCommit(name)
+    } })
   }
   return (
     <div className="path-input faces-input">
@@ -99,7 +105,8 @@ function FacesInput({ nodeId, value, onCommit }: { nodeId: string; value: unknow
             </div>
           ))}
           {!Object.keys(selections).length && <div className="faces-menu-empty">No saved selections yet</div>}
-          <button className="faces-menu-save" disabled={!keys.length} onClick={saveAs}>
+          <button className="faces-menu-save" disabled={!keys.length} onClick={saveAs}
+            title="Other nodes can then use the name too, and picking with the name chosen updates it everywhere">
             Save these {keys.length} faces as…
           </button>
         </div>
@@ -115,7 +122,7 @@ const PATH_EXTS: Record<string, { exts: string[]; mode: 'open' | 'save' }> = {
   'pattern.picture': { exts: ['.png', '.jpg', '.jpeg', '.bmp'], mode: 'open' },
 }
 
-function PortEditor({ nodeId, typeId, port, value, unit }: {
+export function PortEditor({ nodeId, typeId, port, value, unit }: {
   nodeId: string; typeId: string; port: PortSpec; value: unknown; unit?: string
 }) {
   const setInput = useStore((s) => s.setInput)
@@ -184,7 +191,7 @@ function EyeIcon({ open }: { open: boolean }) {
 
 /** Long jobs run on request: Optimize (queued like an export) and Stop. Per node type: what the
  *  buttons say they do. */
-const OPTIMIZERS: Record<string, { run: string; stop: string }> = {
+export const OPTIMIZERS: Record<string, { run: string; stop: string }> = {
   'sim.topology': {
     run: 'Find the stiffest shape for Keep %, or the lightest for the Safety factor (Optimize for; takes a while: the shape grows in the 3D view), then fit it to its stress when Shape optimization is on',
     stop: 'Stop: keeps the shape so far; Optimize continues from it',
@@ -195,7 +202,7 @@ const OPTIMIZERS: Record<string, { run: string; stop: string }> = {
   },
 }
 
-function OptimizeBar({ nodeId, typeId }: { nodeId: string; typeId: string }) {
+export function OptimizeBar({ nodeId, typeId }: { nodeId: string; typeId: string }) {
   // (from its run_start: the nodes before it are read first, and the card must not offer Optimize meanwhile)
   const running = useStore((s) => s.run?.running && s.run.mode === 'optimize' &&
     (s.run.label === `optimize ${nodeId}` || s.status[nodeId]?.state === 'running'))
@@ -222,7 +229,7 @@ function OptimizeBar({ nodeId, typeId }: { nodeId: string; typeId: string }) {
 
 /** Ball, Bar, Box and Pipe: click on a shown body to put the shape there (a Bar: its start, then its end; a
  *  Pipe: its points, one per click, until Done). */
-function PlaceBar({ nodeId, typeId }: { nodeId: string; typeId: string }) {
+export function PlaceBar({ nodeId, typeId }: { nodeId: string; typeId: string }) {
   const placing = useStore((s) => s.placing?.node === nodeId)
   const setPlacing = useStore((s) => s.setPlacing)
   const editing = useStore((s) => !!s.editing)
@@ -262,7 +269,7 @@ function WireLabel({ nodeId, edge, source, color }: { nodeId: string; edge: stri
 }
 
 /** The node's id; double-click to rename it (links and the 3D view follow). */
-function NodeName({ id }: { id: string }) {
+export function NodeName({ id }: { id: string }) {
   const [text, setText] = useState<string | null>(null)
   const editing = useStore((s) => !!s.editing)
   const finish = (commit: boolean) => {
@@ -300,6 +307,7 @@ function EngineNodeView({ id, data, selected }: NodeProps<EngineNode>) {
   const status = useStore((s) => s.status[id])
   const problems = useStore((s) => s.problems[id])
   const visible = useStore((s) => s.visible.includes(id))
+  const selections = useStore((s) => s.selections)
   const toggleVisible = useStore((s) => s.toggleVisible)
   const setInput = useStore((s) => s.setInput)
   const editing = useStore((s) => !!s.editing)
@@ -347,6 +355,30 @@ function EngineNodeView({ id, data, selected }: NodeProps<EngineNode>) {
   const warnings = error ? [] : [...(status?.warnings ?? []), ...(status?.viewWarnings ?? [])]
   const group = data.typeId.startsWith(GROUP_PREFIX) ? data.typeId.slice(GROUP_PREFIX.length) : null
 
+  if (STAGE) {
+    const names = QUICK_INPUTS[data.typeId] ?? spec.inputs.filter((p) => p.type === 'path' || NUMERIC.includes(p.type) || p.type === 'text').map((p) => p.name)
+    const facts = names.filter((n) => !linked[n] && n !== 'direction').flatMap((n) => {
+      const p = spec.inputs.find((q) => q.name === n), v = valueOf(n)
+      if (!p || p.hidden || !portApplies(p, valueOf) || v === undefined || v === '' || v === null) return []
+      if (p.type === 'path') return [String(v).split(/[\\/]/).pop()!]
+      if (p.choices) return p.choices.includes('no') || p.choices.includes('off') ? [] : [String(v)]
+      if (p.type === 'text' && p.name === 'name') return [String(v)]
+      if (typeof v !== 'number') return []
+      return [v === 0 && p.zero ? '' : `${p.label} ${fmtNum(v)}${typeof p.unit === 'string' && p.unit ? ` ${p.unit}` : ''}`].filter(Boolean)
+    }).slice(0, 2)
+    // faces picked, or still to pick, and a file still to choose come first: without them the card does nothing
+    const faces = spec.inputs.find((p) => p.type === 'faces' && !linked[p.name] && portApplies(p, valueOf))
+    const picked = faces ? parseFaceKeys(resolveFaces(valueOf(faces.name), selections)).length : 0
+    const needs = [
+      ...(faces && !picked && valueOf('apply') !== 'all other faces' ? ['faces'] : []),
+      ...spec.inputs.filter((p) => p.type === 'path' && !p.optional && !linked[p.name] && !valueOf(p.name)).map(() => 'a file')]
+    if (faces && picked) facts.splice(0, 2, `${picked} face${picked === 1 ? '' : 's'}`, ...facts.slice(0, 1))
+    return <SmallCard id={id} spec={spec} data={data} selected={!!selected} color={color} facts={facts} needs={needs} linked={linked}
+      applying={applying} visible={canShow ? visible : null} status={status} error={messages[0]} warning={warnings[0]?.[0]}
+      group={group && !editing ? group : null} labels={labels}
+      caseLabel={data.typeId !== LOAD_CASE ? caseLabel : null} flash={flash.on ? ` node-flash node-flash-${flash.n % 2}` : ''} />
+  }
+
   return (
     <div className={`enode ${selected ? 'selected' : ''} ${messages.length ? 'has-error' : ''} ${group ? 'group' : ''}` +
       `${data.collapsed ? ' collapsed' : ''}${data.bypass ? ' bypassed' : ''}` +
@@ -356,6 +388,7 @@ function EngineNodeView({ id, data, selected }: NodeProps<EngineNode>) {
       <div className="enode-header">
         <button className="nodrag collapse-btn" title={data.collapsed ? 'Show the inputs (H)' : 'Collapse to the header (H)'}
           onClick={() => useStore.getState().setNodeFlags([id], { collapsed: !data.collapsed })}>{data.collapsed ? '▸' : '▾'}</button>
+        {STAGE && <span className="enode-icon"><Icon name={spec.category} size={15} /></span>}
         <span className={`status-dot ${status?.state ?? 'idle'}`} />
         <span className="enode-title">{spec.title}</span>
         <NodeName id={id} />
@@ -475,6 +508,130 @@ function FarFace({ title, sub, state }: { title: string; sub: string; state: str
     <div className="enode-far" aria-hidden>
       <div className="enode-far-title">{title}</div>
       <div className="enode-far-sub"><span className={`status-dot ${state}`} /><span>{sub}</span></div>
+    </div>
+  )
+}
+
+/** The small card (the Stage look): what the node is, and a named row for every connection. Its settings are in
+ *  the panel beside the 3D view. While a wire is pulled, the ports that take it stand out, and the card under the
+ *  pointer lists everything it can go to, settings too. */
+function SmallCard({ id, spec, data, selected, color, facts, needs, linked, applying, visible, status, error, warning, caseLabel, flash, group, labels }: {
+  id: string; spec: NodeSpec; data: EngineNode['data']; selected: boolean; color: string; facts: string[]
+  /** what is not an input to connect but still missing: faces to pick, a file */
+  needs: string[]
+  linked: Record<string, string>; applying: PortSpec[]; visible: boolean | null; status: NodeStatus | undefined
+  error: string | undefined; warning: string | undefined; caseLabel: string | null; flash: string
+  /** a group's name (outside it): Edit opens it, Ungroup puts its nodes back */
+  group: string | null
+  /** its wires drawn as labels (wires.wireLabels) */
+  labels: { in: Record<string, string>; out: Record<string, number> }
+}) {
+  const from = useLink((l) => l.from)
+  const over = useLink((l) => l.over === id)
+  const card = useRef<HTMLDivElement>(null)
+  const [open, setOpen] = useState(false)
+  const update = useUpdateNodeInternals()
+  const title = data.typeId === SETTING_TYPE ? id : spec.title
+  const sub = data.typeId === SETTING_TYPE ? `= ${fmt(data.inputs.value ?? spec.inputs.find((p) => p.name === 'value')?.default)}` : facts.join(' · ') || id
+  const wires = applying.filter((p) => linked[p.name] || isWirePort(spec, p))
+  const spare = wires.filter((p) => p.optional && !linked[p.name])
+  const folded = spare.length > 1 && !open ? spare : []
+  const rows = wires.filter((p) => !folded.includes(p))
+  const missing = wires.filter((p) => isMissing(p, linked, data.inputs[p.name]))
+  // (a Math card's input may hold a number instead of a wire)
+  const typed = (p: PortSpec) => (NUMERIC.includes(p.type) && !linked[p.name] && !missing.includes(p) ? fmt(data.inputs[p.name] ?? p.default) : '')
+  const fits = from ? fitting(id, from) : []
+  // what fits but has no row on the card: rows under it; where there is no room for them, or the card is too small to
+  // read, a note beside it with every name (let go over the card to choose)
+  const more = over && from?.side === 'source' ? fits.filter((p) => !rows.includes(p)) : []
+  const editor = over && from ? card.current?.closest('.editor') : null
+  const rect = editor ? card.current!.getBoundingClientRect() : null
+  const far = !!editor && !!rect && fits.length > 0 && (editor.hasAttribute('data-far') ||
+    more.length > 0 && rect.bottom + (more.length * 28 + 40) * rect.width / 236 > editor.getBoundingClientRect().bottom)
+  const extra = far ? [] : more
+  const takes = (p: PortSpec) => fits.includes(p)
+  const key = [...rows, ...extra].map((p) => p.name).join(' ')
+  useEffect(() => { update(id) }, [id, key, update])
+  const main = from?.side === 'source' ? fits.some((p) => isWirePort(spec, p)) : fits.length > 0
+  const link = !from ? '' : from.node === id ? ' pulling' : fits.length ? (main ? ' fits' : ' fits-setting') : ' nofit'
+  const sideways = (p: PortSpec) => linked[p.name] ? `${p.label} ← ${linked[p.name]}. ${p.doc ?? ''}` : `${p.label}: not connected${p.optional ? ' (optional)' : ''}. ${p.doc ?? ''}`
+  return (
+    <div ref={card} className={`enode chip${selected ? ' selected' : ''}${error ? ' has-error' : ''}${warning ? ' has-warning' : ''}${data.bypass ? ' bypassed' : ''}${data.collapsed ? ' collapsed' : ''}${link}${flash}`}
+      style={{ ['--cat' as string]: color }} onDoubleClick={group ? () => useStore.getState().editGroup(group) : undefined}>
+      <div className="chip-head" title={spec.doc}>
+        <span className="enode-icon"><Icon name={spec.category} size={18} /></span>
+        <div className="chip-text"><b>{title}</b>
+          {status?.state === 'running' ? <span>{status.progress ? `${status.step ? `${status.step} ` : ''}${status.progress[0]} / ${status.progress[1]}`
+            : status.view ? 'Meshing for the view…' : 'Working…'}</span>
+            : missing.length + needs.length ? <span className="chip-needs">Needs {[...needs, ...missing.map((p) => p.label)].join(' and ')}</span>
+            : error ? <span className="chip-error" title={error}>{error}</span>
+            : <span title={warning}>{caseLabel ? <i className="case-chip">{caseLabel}</i> : null}{sub}</span>}</div>
+        {status?.state === 'running' && <span className="status-dot running" />}
+        {visible !== null && <button className={`eye nodrag ${visible ? 'shown' : ''}`} title={visible ? 'Hide in 3D view' : 'Show in 3D view'}
+          onClick={() => useStore.getState().toggleVisible(id)}><EyeIcon open={visible} /></button>}
+      </div>
+      <div className="chip-ports">
+        <div className="chip-in">
+          {rows.map((p) => (
+            <div key={p.name} title={sideways(p)}
+              className={`chip-row${linked[p.name] ? ' wired' : ''}${missing.includes(p) ? ' missing' : ''}${from?.side === 'source' && takes(p) ? ' takes' : ''}`}>
+              <Handle type="target" position={Position.Left} id={p.name} className="handle" style={{ ['--port' as string]: TYPE_COLORS[p.type] }}
+                onPointerDownCapture={linked[p.name] ? (e) => {
+                  const wire = useStore.getState().edges.find((w) => w.target === id && w.targetHandle === p.name)
+                  if (wire) pickUpWire(e, wire.id)
+                } : undefined}
+                onMouseDownCapture={linked[p.name] ? (e) => {
+                  if (e.button === 0 && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) e.stopPropagation()
+                } : undefined} />
+              <span>{p.label}</span>
+              {typed(p) && <em className="chip-value">{typed(p)}</em>}
+              {labels.in[p.name] && <WireLabel nodeId={id} edge={labels.in[p.name]} source={linked[p.name]} color={TYPE_COLORS[p.type] ?? '#888'} />}
+            </div>
+          ))}
+          {spare.length > 1 && <button className="nodrag chip-more" onClick={() => setOpen(!open)}
+            title={spare.map((p) => p.label).join(', ')}>{open ? 'Fewer' : `${spare.length} optional`}</button>}
+        </div>
+        <div className="chip-out">
+          {spec.outputs.map((o) => (
+            <div key={o.name} title={`${o.label} (${o.type}). Pull a wire from here. ${o.doc ?? ''}`} className={`chip-row${from?.side === 'target' && takes(o) ? ' takes' : ''}`}>
+              <span>{o.label}</span>
+              <Handle type="source" position={Position.Right} id={o.name} className="handle" style={{ ['--port' as string]: TYPE_COLORS[o.type] }} />
+            </div>
+          ))}
+        </div>
+      </div>
+      {OPTIMIZERS[data.typeId] && <OptimizeBar nodeId={id} typeId={data.typeId} />}
+      {PLACE_PORTS[data.typeId] && <PlaceBar nodeId={id} typeId={data.typeId} />}
+      {group && (
+        <div className="enode-row optimize-row">
+          <button className="nodrag optimize-btn" title="Open the group to change its nodes (every copy follows; also double-click)"
+            onClick={() => useStore.getState().editGroup(group)}>Open group</button>
+          <button className="nodrag optimize-btn plain" title="Put the group's nodes back in place of this node"
+            onClick={() => useStore.getState().ungroup(id)}>Ungroup</button>
+        </div>
+      )}
+      {extra.length > 0 && (
+        <div className="chip-drawer">
+          <div className="chip-drawer-head">Also fits</div>
+          {extra.map((p) => (
+            <div key={p.name} className="chip-row takes">
+              <Handle type={from!.side === 'source' ? 'target' : 'source'} position={from!.side === 'source' ? Position.Left : Position.Right} id={p.name}
+                className="handle" style={{ ['--port' as string]: TYPE_COLORS[p.type] }} />
+              <span>{p.label}</span>
+              {from!.side === 'source' && linked[p.name] && <em>now {linked[p.name]}</em>}
+            </div>
+          ))}
+        </div>
+      )}
+      {far && rect && createPortal(
+        <div className="link-hint" style={{ left: Math.max(8, Math.min(rect.left, window.innerWidth - 268)), top: Math.max(8, rect.top - 8) }}>
+          <b>{title}</b>
+          {fits.map((p) => <span key={p.name}>{p.label}{from!.side === 'source' && linked[p.name] ? <em>now {linked[p.name]}</em> : null}</span>)}
+          <small>{fits.length === 1 && !linked[fits[0].name] ? 'Let go to connect' : 'Let go to choose'}</small>
+        </div>, document.body)}
+      {status?.state === 'running' && status.progress && (
+        <div className="progress"><div style={{ width: `${(100 * status.progress[0]) / status.progress[1]}%` }} /></div>)}
+      <FarFace title={title} sub={data.typeId === SETTING_TYPE ? sub : id} state={status?.state ?? 'idle'} />
     </div>
   )
 }

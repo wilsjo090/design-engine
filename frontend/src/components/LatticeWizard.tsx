@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from 'react'
 import { create } from 'zustand'
 import { useStore } from '../store'
 import type { EngineNode, GraphEdit } from '../types'
-import { type Source, meshAndExport, modifyEdit, roundNice, slotAnchor, upstream, withSource } from '../viewActions'
+import { type Source, hideCovers, meshAndExport, modifyEdit, roundNice, slotAnchor, upstream, withSource } from '../viewActions'
 import { closeOtherWizards, registerWizard } from '../wizards'
 import { PickFaces, cadPort, nodeOf, specOf, useSources, valueOf } from './AnalysisWizard'
 import { useBrowser } from './FileBrowser'
@@ -154,7 +154,7 @@ function settle() {
   if (!made) return
   if (st.picking && pickNodes(st, made).includes(st.picking.node)) st.setPicking(null)
   const shown = shownResult(st, made)
-  if (shown && shown !== made.cad && useStore.getState().visible.includes(made.cad)) useStore.getState().toggleVisible(made.cad)
+  if (shown && shown !== made.cad) hideCovers(made.cad, shown)
 }
 
 function go(step: number) {
@@ -387,7 +387,7 @@ function PartStep() {
     const port = cadPort(st, chosen)
     if (!port) return
     const made = createFill({ node: chosen, port, key: '' }, into ?? chosen)
-    if (made) useLatticeWizard.setState({ made, step: LATTICE, base: null })
+    if (made) { useLatticeWizard.setState({ made, step: LATTICE, base: null }); settle() }
   }
 
   if (!sources.length) {

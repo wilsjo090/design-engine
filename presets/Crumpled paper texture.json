@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Flat facets that meet in sharp random folds. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it. Every Seed gives another one.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "crumpled paper",
+        "spacing": 12.0,
+        "height": 4.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

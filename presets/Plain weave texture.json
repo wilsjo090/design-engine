@@ -1,0 +1,23 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Strands over one, under one. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "plain weave",
+        "spacing": 6.0,
+        "height": 1.2,
+        "gaps": "closed"
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

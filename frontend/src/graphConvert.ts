@@ -1,3 +1,4 @@
+import { STAGE } from './look'
 // Recipe JSON (engine format) <-> React Flow nodes and edges.
 import type { EngineEdge, EngineNode, GroupDef, NodeSpec, Recipe } from './types'
 import { GROUP_IN, GROUP_OUT, GROUP_PREFIX, SETTING_TYPE, TYPE_COLORS, isLink } from './types'
@@ -63,7 +64,7 @@ function autoLayout(recipe: Recipe): Record<string, [number, number]> {
   }
   ids.forEach((id) => visit(id, new Set()))
   // Long chains wrap into bands of COLS columns so the graph stays roughly screen-shaped.
-  const COLS = 5, DX = 320, DY = 200
+  const COLS = 5, DX = 380, DY = 200
   const rows: Record<number, number> = {}
   for (const id of ids) rows[depth[id]] = (rows[depth[id]] ?? 0) + 1
   const bandHeight: number[] = []
@@ -86,7 +87,7 @@ function autoLayout(recipe: Recipe): Record<string, [number, number]> {
  *  each column ordered by where its inputs sit and stacked by the cards' measured heights, starting at
  *  the group's top-left corner. */
 export function tidyPositions(nodes: EngineNode[], edges: EngineEdge[], ids: Set<string>) {
-  const DX = 320, GAP = 28
+  const SPACE = 60, GAP = 28   // between columns (each as wide as its widest card) and between cards
   const chosen = nodes.filter((n) => ids.has(n.id))
   const inner = edges.filter((e) => ids.has(e.source) && ids.has(e.target) && e.source !== e.target)
   const depth: Record<string, number> = {}
@@ -100,11 +101,20 @@ export function tidyPositions(nodes: EngineNode[], edges: EngineEdge[], ids: Set
     return (depth[id] = d)
   }
   chosen.forEach((n) => visit(n.id, new Set()))
+  if (STAGE) {
+    // a card stands just before the first one it feeds (a load beside its load case, not in one tall column of all
+    // loads), unless something is made from it in many places: then where its own inputs put it
+    for (const n of [...chosen].sort((a, b) => depth[b.id] - depth[a.id])) {
+      const next = inner.filter((e) => e.source === n.id).map((e) => depth[e.target])
+      if (next.length && new Set(next).size <= 2) depth[n.id] = Math.max(depth[n.id], Math.min(...next) - 1)
+    }
+  }
   const left = Math.min(...chosen.map((n) => n.position.x)), top = Math.min(...chosen.map((n) => n.position.y))
   const columns: EngineNode[][] = []
   for (const n of chosen) (columns[depth[n.id]] ??= []).push(n)
   const placed: Record<string, { x: number; y: number }> = {}
-  columns.forEach((column, d) => {
+  let x = left
+  columns.forEach((column) => {
     if (!column) return
     // in the order of their inputs' heights (fewer crossing links), else as they were
     const key = (n: EngineNode) => {
@@ -113,9 +123,10 @@ export function tidyPositions(nodes: EngineNode[], edges: EngineEdge[], ids: Set
     }
     let y = top
     for (const n of [...column].sort((a, b) => key(a) - key(b))) {
-      placed[n.id] = { x: left + d * DX, y }
+      placed[n.id] = { x, y }
       y += (n.measured?.height ?? 200) + GAP
     }
+    x += Math.max(...column.map((n) => n.measured?.width ?? 280)) + SPACE
   })
   return placed
 }

@@ -1,0 +1,36 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Bowls cut from both sides of a wall, the ones behind between the ones in front, so that they open into each other. For a wall about 5-8 mm thick (Size and Spacing larger for a thicker one). Connect your CAD bodies to the grille's Body and your part to A of Boolean Subtract, pick the front faces only, then show Boolean Subtract.",
+  "nodes": [
+    {
+      "id": "grille",
+      "type": "pattern.grille",
+      "inputs": {
+        "faces": "",
+        "shape": "round",
+        "profile": "bowl",
+        "size": 10.0,
+        "spacing": 10.8,
+        "margin": 2.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": "cut",
+      "type": "implicit.subtract",
+      "inputs": {},
+      "links": {
+        "b": "grille.out"
+      },
+      "pos": [
+        680,
+        0
+      ]
+    }
+  ]
+}

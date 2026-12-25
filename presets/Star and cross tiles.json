@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Eight-pointed stars with crosses between them, a groove round every tile. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "star and cross",
+        "spacing": 14.0,
+        "height": 0.8
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

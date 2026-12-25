@@ -96,6 +96,8 @@ def gpu_memory():
 
 
 GPU_WORKER_BYTES = int(0.8 * 2**30)   # measured: CUDA context + one petal's arrays, per process
+GPU_WORKER_COMMIT = int(0.6 * 2**30)  # what such a process commits beyond its RAM: Windows counts its GPU memory too
+#                                       (view blocks: 0.5 GB resident, 1.3 GB committed, 2026-12-24)
 GPU_HEADROOM = int(1.5 * 2**30)       # left free for other programs (display, browser, CAD)
 # Below this the GPU is no faster (Draft lamp edits: GPU 1.6 s, CPU 1.5 s) but a CUDA context
 # costs each process ~0.35 GB RAM and ~0.5 GB GPU memory, so small grids stay on the CPU.

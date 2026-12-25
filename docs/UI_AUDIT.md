@@ -109,8 +109,8 @@ The question: what else would make the editor easier or faster to use? Done firs
 ## Found, not fixed
 
 1. The log keeps the previous recipe's last message after Open/New (NODE_AUDIT P3 "Layout", still so).
-2. On a narrow graph pane the minimap covers a third of the graph and the log box sits on the zoom
-   buttons; the pick banner (max 70% wide) turns into a tall narrow column when the 3D view is narrow.
+2. ~~On a narrow graph pane the minimap covers a third of the graph and the log box sits on the zoom
+   buttons; the pick banner turns into a tall narrow column when the 3D view is narrow~~: fixed 2026-12-25 (below).
 3. Shape textures are not scaled to the face like noise is: on a narrow face a preset's Edge margin and
    Spacing leave 0 shapes (the card says so). The menu's hex studs now use a 1 mm margin.
 4. `recipes/kakformsgrej.json` and `recipes/testlamp2.json` have a Mesh node without a body, so
@@ -180,3 +180,76 @@ Fixed (all checked again in the test editor):
 
 Not changed: Undo back to the saved state still marks the recipe unsaved. Not tested: Ctrl+click to add a node to the
 selection (the test tool sends no real Ctrl key; the selection was set another way).
+
+## Things on top of each other (2026-12-25)
+
+The question: does it look good while it is used, since things sometimes were stacked on top of each other? The test
+editor was used as a person would, at 1600 x 900, 1280 x 720 and 1024 x 768: every saved recipe opened, cards added
+from the library, presets and the 3D view's menus, settings opened, faces picked with all panels open, the three
+wizards run, groups and frames made, sliced, optimized. A script looked for cards over cards, panels over panels or
+buttons, and text cut off; pictures were looked at for the rest.
+
+Found and fixed, cards in the graph:
+
+1. **Cards lay on cards**: 6 of the 22 recipes opened so. Cards got taller after they were placed (a note, warnings,
+   "more settings"), and recipes had been laid out when cards were smaller. A card that grows now moves those below it
+   down, and they go back when it shrinks (`cardLayout.settle`); a recipe whose cards overlap is spread out as it opens
+   (`spread`), without counting as a change. Cards you drag on top of others stay there.
+2. **New cards landed on old ones** (library, presets, paste, Ctrl+D, the 3D view's menus, wizards: a new Topology
+   Optimization covered a Load). They go to the nearest free spot by their real size (`cardSize`, `spotNear`,
+   `spotBeside`, `dropFor`), with room left for the wires.
+3. A folded frame left its bar among other cards, and unfolding came back over them; it now unfolds exactly as it was.
+
+The 3D view:
+
+4. **Buttons, legend, the picking banner, slices, variants and panels were each placed by themselves**, so the banner lay
+   under the buttons and the legend under both. They are now one layout (`.viewport-hud`): banner, then legend beside the
+   buttons, then panels, which scroll when there are more than fit; the message at the bottom keeps clear of the axis
+   gizmo and wraps instead of being cut.
+5. **Stripes and speckles over a part** while a body and what is made from it were both shown (the CAD part and its
+   textured or optimized body share faces): one of them is now clearly in front (`stackedBodies`): the picked one, then a
+   coloured one, then the one made from the other (so a part shows through the holes cut in it). Guide shapes (Ball, Bar, Box, Pipe) likewise.
+6. **After the wizards the original part hid the result** (an optimized shape inside its design space, a lattice in the
+   cut): the wizards hide it and say so in the log (`hideCovers`).
+
+The rest:
+
+7. The recovery banner covered the toolbar's buttons and the library: it and the "another tab" banner are rows of their own.
+8. The small map lay over cards in its corner: it only shows when some card is outside the view. The log box no longer
+   sits on the zoom buttons, the "1 selected" bar no longer pops up for a single card, and names on zoomed-out cards
+   keep the lower half of their g's. The graph zooms out far enough for the lamp's 50 cards.
+9. The library's tabs keep their names at 1280 px (they turned into bare icons), and a wizard's Next stays in sight
+   when its step is taller than the view.
+10. F (frame) typed its own f into the name box ("Framef"); B, H and F work with Caps Lock too. Names with spaces, å, ä
+    or ö are written the way the engine takes them ("våg nummer 2" becomes vag_nummer_2) instead of being refused.
+11. The quick-edit box can be dragged by its head, off what it covers.
+12. The face menu ran off a 720 px high view: *Woven and tiled* and *Grown and random* are inside *Texture ▸*.
+13. **A force "into the face" on a hole does nothing** (the pushes cancel all round it), and it is what the wizard
+    starts with: the optimizer then warned about "too little material". The Load now says so as soon as the faces are
+    picked, on its card and in the wizard, and what to choose instead (`nodes_fea.CANCELS`).
+
+After: 0 cards on cards in all 22 recipes, and nothing over anything else at the three sizes. Still so: at 1024 x 768 the
+panels cover a good part of the 3D view, and a tall wizard step reaches over the axis gizmo. Not tested: Ctrl+click to
+add a node to the selection (the test tool sends no real Ctrl key).
+
+## The Stage look (2026-12-25)
+
+Chosen from five proposed looks: the part fills the window, the graph is a sheet over it with small cards, and the
+selected card's settings are in a panel. The look before is still there (*View ▸ Graph and part side by side*); in five
+use cases its pictures were the same as before the change but for the clock.
+
+Tried in the built editor, in pictures: a new recipe from a STEP file or a box, texture, lattice and analysis wizards, picking faces,
+Ctrl+click on faces, section and print check together, static analysis, topology and frame optimization with progress and Stop, groups
+(folded, opened), a field slice, an error, variants, menus on body and node, library, Find, "+ Node", the kept-changes
+banner, Save, Export, changing a source from the panel, a graph of 50 nodes, windows from 1000 x 640 to 2560 x 1300.
+
+Found on the way and fixed:
+
+1. The banner of kept changes lay behind the floating toolbar.
+2. A long result note and its warnings pushed the settings out of the panel: they fold to two lines, a click shows all.
+3. A shape drawn in a new recipe left the empty Import STEP behind, so every run failed: the shape takes its place.
+4. "+ Node" opened its list below the window's edge.
+5. A message with a long path lost the path ("Exported …").
+6. In narrow windows the status lay over the panel's title.
+
+Still so: recipes laid out for the big cards open spread out until Tidy is pressed once; at 1000 x 640 the panel covers part of the 3D view.

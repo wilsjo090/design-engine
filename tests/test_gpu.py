@@ -757,6 +757,49 @@ def test_gpu_hole_depths_match_cpu(gpu, cad_part):
     assert np.allclose(on_gpu.depth, cpu.depth, atol=1e-4) and np.allclose(on_gpu.outer, cpu.outer, atol=1e-4)
 
 
+def test_gpu_reliefs_match_cpu(gpu, cad_part):
+    # woven designs on a flat face with a hole in it and on a fillet, their gaps and a grille's hollows
+    from engine import designs, grille, relief
+    from engine import offset_faces as OF
+    grid = Grid.from_bounds(cad_part.bounds, 0.3, 2.0)
+    body = F.body_from_mesh(cad_part, 3.0)
+    for face, name, level in ((10, "trefoil weave", "raised"), (10, "hemp leaf", "sunk"), (3, "arcs", "raised"),
+                              (10, "brain coral", "sunk"), (10, "Penrose tiles", "raised"), (3, "cracked earth", "raised")):
+        kind, step = designs.DESIGNS[name], 8.0
+        chart = relief.Chart(cad_part, [face], kind, step)
+        patch = OF.Patch(cad_part, cad_part.face_attributes["cad_face"], [face])
+        out = relief.moved(body, cad_part, chart, patch, name, 1.0, level, 1.0, strand=kind.strand * step, spacing=step)
+        cut = relief.gaps_cut(cad_part, chart, patch, name, kind.strand * step, step, margin=1.0, over=1.0)
+        # (gaps: measured 0.003 mm in 0.1% of the samples; a sample follows the face's normals, which on the GPU
+        # are read at a float32 closest point)
+        faded = None if cut is None else relief.gaps_cut(
+            cad_part, chart, patch, name, kind.strand * step, step, margin=1.0, over=1.0, sizes=relief.GapSizes(
+                cad_part, chart, patch, name, kind.strand * step, step, F.smoothstep(F.AXES["x"], 10.0, 40.0), 0.5))
+        for field, within in ((out, 1e-3), (cut, 5e-3), (faded, 5e-3)):
+            if field is None:
+                continue
+            cpu = F.Context(grid).eval_full(field)
+            on_gpu = backend.to_host(F.Context(grid, xp=gpu).eval_full(field))
+            assert (np.sign(on_gpu) != np.sign(cpu))[np.abs(cpu) > 1e-2].sum() == 0
+            near = np.abs(cpu) < 0.5
+            assert near.sum() > 1000 and np.percentile(np.abs(on_gpu - cpu)[near], 99.9) < within
+    bowls = grille.grille(cad_part, [10], size=5, spacing=5.5).field
+    assert np.array_equal(F.Context(grid).eval_full(bowls), backend.to_host(F.Context(grid, xp=gpu).eval_full(bowls)))
+
+
+def test_gpu_designs_match_cpu(gpu):
+    from engine import designs, relief
+    rng = np.random.default_rng(0)
+    x, y = rng.uniform(-7, 7, (2, 200_000))
+    for name, kind in designs.DESIGNS.items():
+        p = designs.Params(kind.strand, 0.08, 4)
+        if kind.prepare is not None:
+            p.tile, p.start, p.size = kind.prepare(p, (-8.0, -8.0), (8.0, 8.0))
+            p.tile = relief.Shared(p.tile)
+        cpu, on_gpu = (relief._heights(kind, x, y, p, xp) for xp in (np, gpu))
+        assert np.percentile(np.abs(cpu - on_gpu), 99.99) < 1e-6, name      # (a point on a tile's edge may fall either way)
+
+
 def test_gpu_offset_faces_match_cpu(gpu, cad_part):
     # the top (fillets round it: a step with a foot; the 16 mm hole in it: walls running on along its
     # wall) raised and sunk: the faces' closest points come from the Warp kernel (float32) on the GPU

@@ -441,9 +441,10 @@ def band_for(reach, edge, edge_size, foot, foot_size):
 
 
 def offset_faces(body, patch, distance, low, high, sides="straight", edge="sharp", edge_size=0.0, foot="sharp",
-                 foot_size=0.0, caps=(math.inf, math.inf)):
+                 foot_size=0.0, caps=(math.inf, math.inf), inset=0.0):
     """`body` with the faces of `patch` moved by `distance` mm (a number or a field, cut to low..high),
-    sides straight or round, Edge and Foot shaped (see the module doc); caps = walls(...)."""
+    sides straight or round, Edge and Foot shaped (see the module doc); caps = walls(...). inset: only what
+    lies more than this many mm inside the faces' border moves (a plain frame is left along it)."""
     if sides not in ("straight", "round"):
         raise ValueError("sides must be straight or round here (blend is a Texture with a Face Mask)")
     if edge not in EDGES or foot not in EDGES:
@@ -456,7 +457,7 @@ def offset_faces(body, patch, distance, low, high, sides="straight", edge="sharp
     field = distance if isinstance(distance, Field) else None
     plain = None if field is not None else np.float32(min(max(float(distance), low), high))
     down, up = (float(c) for c in caps)
-    edge_size, foot_size = float(edge_size), float(foot_size)
+    edge_size, foot_size, inset = float(edge_size), float(foot_size), float(inset)
 
     # a plain distance at least GAP out has no recess, one at least GAP in no slab (their values could
     # only differ off the surface): leaving them out saves time and memory
@@ -483,6 +484,8 @@ def offset_faces(body, patch, distance, low, high, sides="straight", edge="sharp
         xp.clip(u, 0.0, 1.0, out=u)
         grow = xp.where(u < 1.0, TAPER * u / xp.maximum(1.0 - u, 1e-6), FAR)
         del u
+        if inset > 0:
+            lat, s = lat + np.float32(inset), xp.zeros((1, 1, 1), dtype=xp.float32)
         result = ctx.eval(body)
         if raising:
             e_down = xp.minimum(xp.maximum(out, GAP), down)
@@ -520,7 +523,7 @@ def offset_faces(body, patch, distance, low, high, sides="straight", edge="sharp
 
     key = _digest("offset-faces", geom.key, body.key, None if field is None else field.key,
                   None if plain is None else float(plain), low, high, sides, edge, edge_size, foot, foot_size,
-                  down, up)
+                  down, up, *((inset,) if inset > 0 else ()))
     children = (geom, body) + ((field,) if field is not None else ())
     out_reach = max(high, 0.0)
     bounds, grown = body.bounds, body.grown

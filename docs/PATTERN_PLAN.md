@@ -253,3 +253,56 @@ Open questions:
 - [ ] Mixing shapes in one node (alternating round and hex)? The node has one shape; use several.
 - [ ] Is the default edge margin of 2 mm right for your parts?
 - [ ] Should text, logos or image heightmaps follow right after, or later?
+
+## Relief Pattern, Two-sided Grille, domed studs (2026-12-24, done)
+
+Asked for: the woven panel of a reference picture (three-armed stars over and under each other round three-sided gaps, cut
+off by a plain frame), the Mac Pro's front, and other interesting designs. Pictures: [woven panel and
+grille](patterns/woven_and_grille.png), [all designs](patterns/designs.png), [round a tube](patterns/on_a_tube.png),
+[studs](patterns/studs.png).
+
+**Relief Pattern** (`engine/designs.py`, `engine/relief.py`). Designs: trefoil weave (the reference), cane, plain, twill
+and basket weave, knit, chainmail, fish scales, dragon scales, waves, cubes, folds, star and cross, petals, arcs (tubes
+winding at random), hemp leaf. Each is a height 0..1 over a cell that repeats; six of them also know their gaps.
+
+- *Through Offset Faces, not Texture.* As a 0..1 pattern into Texture the design ended in ragged slopes at a frame, since
+  an offset's side is as wide as the pattern falls. Moving the faces (`offset_faces`, `inset` = the frame) ends it at a
+  straight wall, raised or sunk.
+- *The gaps come from the design, not from thresholding it.* They are exact 2D distances, cut through the wall along the
+  faces' normals and read by the same chart as the relief. A test checks for every design that nothing of it hangs into a
+  gap and that all its bare floor is gaps (it found the trefoil gap's corner points on the wrong side: the zero line was
+  right, the distances beside it were not).
+- Measured (plates 4-5 mm, a tube of radius 22; 0.2-0.22 mm voxels): all 16 one watertight body on both. Open: trefoil gaps 3.4 mm
+  wide, 29% (Spacing 10); cane 5.1 mm, 32% (Spacing 9); hemp leaf 2.7 mm, 39% (Spacing 16); plain 2.2 mm, 5% (Spacing 10).
+  A twill's and a basket's gaps are about 1 mm or less: closed in the presets.
+- Speed (GPU, 90 x 60 x 6 mm, 0.15 mm): the woven panel 37 s with two test runs beside it; in the editor its Medium preview took 2 s.
+- GPU = CPU: the relief within 0.00002 mm (99.9% of the samples near the surface), the gaps within 0.003 mm (at most 0.007).
+
+**Two-sided Grille** (`engine/grille.py`). Bowls of 10 mm at 10.8 mm in a 6 mm wall: 5.1 mm deep, openings 3.6 mm wide, 45%
+open; 12 mm at 12.6 in 8 mm: 4.7 mm, 57%. Cones instead of bowls left loose pieces wherever they were deep enough to
+meet, so the other profile is tapered with a flat floor.
+
+**Masks** ([pictures](patterns/masks.png)). Fade on Relief Pattern and Size scale on the grille take a Face Mask, a Smooth
+Step or any 0..1 field. At first Fade only flattened the design and its gaps were still cut through where the mask was 0;
+now a gap shrinks with the fade at its middle and closes under 0.5 mm. Reliefs also run before or after a Texture:
+raised ones cover the bumps under them (the higher of the two shows), a Texture after them adds to both.
+
+**Grown and random designs** (the same day; `engine/generated.py`; pictures: [on a plate](patterns/grown.png), [round a
+tube](patterns/grown_on_a_tube.png), [with masks](patterns/grown_masks.png)). 14 more designs of Relief Pattern, so frame,
+Fade, level and closing round a tube work as for the others: brain coral, fingerprint, sand ripples, cracked earth, basalt,
+hammered, leaf veins, crumpled paper, terraces, craters, wood grain, hull panels, Penrose tiles, tangle. Seed gives another
+one, Randomness how uneven the cells are.
+
+- *Random by cell, not by a list of points.* Every random number is hashed from a whole-numbered cell, wrapped to the face's
+  girth first: the same in blocks bit for bit, no seam on a tube (within 2e-13), nothing to hand to the workers. The
+  distance to a cell's edge is exact (against every point around: within 2e-15 at any Randomness).
+- *Grown ones.* The Swift-Hohenberg equation stepped with FFTs on a tile that repeats after 16-64 Spacings; its steps have to
+  be clipped to -1..1, else some seeds ran off to NaN. The ridges' height is evened out afterwards.
+- *Penrose tiles.* Each seed is an offset of the five sets of lines, sum 0. Taking the offsets less their mean gave seeds that
+  drew the same tiles near the middle; now they are drawn evenly and the tiling moved with them. Tests: no point without a
+  tile, none under two, wide to narrow as the golden ratio.
+- Measured: all 14 one watertight body on a plate (80 x 60 x 5 mm) and on a tube of radius 22; 0.1-1.4 s per 500k samples on
+  the CPU; GPU = CPU within 0.000001 of the height. In the editor Final took 2-5 s on a 90 x 60 mm face.
+
+**Profiles** of Surface Pattern: dome and pyramid beside flat. Presets: golf ball dimples, pyramid studs, cobblestones, tread
+plate. Shapes that only touch no longer count as overlapping (rounding made 157 pairs of the pyramids overlap).

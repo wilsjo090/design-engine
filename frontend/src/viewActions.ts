@@ -18,7 +18,8 @@ import { bypassInput, isLink, parseFaceKeys, resolveFaces } from './types'
 type State = ReturnType<typeof useStore.getState>
 
 /** Nodes that take faces of the CAD body on their `cad` input. */
-const FACE_NODES = ['sim.fixed', 'sim.load', 'field.face_mask', 'pattern.holes', 'pattern.surface', 'pattern.picture', 'pattern.text']
+const FACE_NODES = ['sim.fixed', 'sim.load', 'field.face_mask', 'pattern.holes', 'pattern.surface', 'pattern.picture', 'pattern.text',
+  'pattern.relief', 'pattern.grille']
 /** Supports and loads: chained through `add_to`; the last of a chain feeds an analysis' `conditions`. */
 const CHAIN_NODES = ['sim.fixed', 'sim.load']
 const MATERIALS = ['sim.material', 'sim.custom_material']
@@ -70,8 +71,53 @@ export const SHAPE_TEXTURES: TextureKind[] = ([
   ['Voronoi web', 0.6, { shape: 'voronoi', web: 0.8, corner_radius: 0.4, spacing: 5, randomness: 0.9, invert: 'yes', softness: 0.3, margin: 1 }],
   ['Scattered dots', 0.5, { shape: 'round', size: 1.5, spacing: 4, randomness: 1, softness: 0.4, margin: 1 }],
   ['Low-poly facets', 0.6, { shape: 'delaunay', web: 0.8, corner_radius: 0.2, spacing: 6, randomness: 0.7, softness: 0.5, margin: 1 }],
+  ['Golf dimples', -0.8, { shape: 'round', size: 5, spacing: 5.5, profile: 'dome', margin: 1 }],
+  ['Pyramid studs', 1.5, { shape: 'square', size: 5, layout: 'grid', spacing: 5, profile: 'pyramid', margin: 1 }],
+  ['Cobblestones', 1.5, { shape: 'voronoi', web: 0.7, corner_radius: 0.8, spacing: 7, randomness: 0.7, profile: 'dome', margin: 1 }],
+  ['Tread plate', 1, { shape: 'diamond', size: 2.5, length: 10, layout: 'grid', spacing: 4, rotation: 45, alternate: 'checker 90', profile: 'dome', margin: 1.5 }],
 ] as [string, number, Record<string, unknown>][]).map(([label, height, inputs]) =>
   ({ kind: 'shapes', label, title: SHAPE_TITLE, shape: { height, inputs } }))
+/** Woven, scaled and tiled designs a face can get in one step: a Relief Pattern the shown body runs through
+ *  (settings from the presets of the same name; the frame and the size fit the face). */
+interface ReliefKind { label: string; title: string; inputs: { design: string; spacing: number; height: number } & Record<string, unknown> }
+const RELIEFS: ReliefKind[] = [
+  { label: 'Woven trefoil panel', title: 'Three-armed stars woven round open three-sided gaps, in a plain frame',
+    inputs: { design: 'trefoil weave', spacing: 10, height: 1.5, level: 'sunk', frame: 3 } },
+  { label: 'Cane panel', title: 'Strands in three directions round open hexagons, like a cane seat',
+    inputs: { design: 'cane weave', spacing: 9, height: 1.5, level: 'sunk', frame: 3 } },
+  { label: 'Hemp leaf panel', title: 'Japanese lattice work (asanoha), its gaps open',
+    inputs: { design: 'hemp leaf', spacing: 16, height: 1, level: 'sunk', frame: 3 } },
+  { label: 'Plain weave', title: 'Strands over one, under one', inputs: { design: 'plain weave', spacing: 6, height: 1.2, gaps: 'closed' } },
+  { label: 'Carbon twill', title: 'Over two, under two, like carbon fibre', inputs: { design: 'twill weave', spacing: 3, height: 0.5, softness: 0.2, gaps: 'closed' } },
+  { label: 'Basket weave', title: 'Pairs of strands over pairs', inputs: { design: 'basket weave', spacing: 5, height: 1, gaps: 'closed' } },
+  { label: 'Knit', title: 'Knitted stitches', inputs: { design: 'knit', spacing: 6, height: 1.5 } },
+  { label: 'Chainmail', title: 'Linked rings', inputs: { design: 'chainmail', spacing: 10, height: 2.5 } },
+  { label: 'Fish scales', title: 'Round overlapping scales', inputs: { design: 'fish scales', spacing: 7, height: 1.2 } },
+  { label: 'Dragon scales', title: 'Pointed overlapping scales with a ridge', inputs: { design: 'dragon scales', spacing: 8, height: 1.5 } },
+  { label: 'Seigaiha waves', title: 'Fans of concentric arcs', inputs: { design: 'waves', spacing: 14, height: 1 } },
+  { label: 'Stacked cubes', title: 'Cubes seen from a corner', inputs: { design: 'cubes', spacing: 12, height: 1.5 } },
+  { label: 'Folded paper', title: 'Zigzag pleats', inputs: { design: 'folds', spacing: 10, height: 2 } },
+  { label: 'Star and cross tiles', title: 'Eight-pointed stars with crosses between', inputs: { design: 'star and cross', spacing: 14, height: 0.8 } },
+  { label: 'Petals', title: 'The flower of life', inputs: { design: 'petals', spacing: 12, height: 1.5 } },
+]
+/** The same for designs that are grown or random: they never repeat, and every Seed gives another one. */
+const GROWN: ReliefKind[] = [
+  { label: 'Brain coral', title: 'Ridges that wind and fork, a groove along each', inputs: { design: 'brain coral', spacing: 6, height: 1.5 } },
+  { label: 'Fingerprint', title: 'Even lines that turn in loops and whorls', inputs: { design: 'fingerprint', spacing: 3, height: 0.8 } },
+  { label: 'Leaf veins', title: 'Veins with ever finer ones between them', inputs: { design: 'leaf veins', spacing: 16, height: 1.2 } },
+  { label: 'Wood grain', title: 'Long lines that flow round knots', inputs: { design: 'wood grain', spacing: 3.5, height: 0.7 } },
+  { label: 'Cracked earth', title: 'Plates of dried mud, their rims curled up', inputs: { design: 'cracked earth', spacing: 12, height: 1.2 } },
+  { label: 'Sand ripples', title: 'Wind ripples in sand', inputs: { design: 'sand ripples', spacing: 7, height: 1.2 } },
+  { label: 'Basalt columns', title: 'Six-sided columns broken off at random heights', inputs: { design: 'basalt', spacing: 8, height: 3.5 } },
+  { label: 'Moon craters', title: 'Craters of all sizes with raised rims', inputs: { design: 'craters', spacing: 14, height: 2.5 } },
+  { label: 'Map terraces', title: "Hills in flat steps, as a map's height lines", inputs: { design: 'terraces', spacing: 5, height: 4 } },
+  { label: 'Hammered metal', title: 'The dents of a hammer, meeting in sharp ridges', inputs: { design: 'hammered', spacing: 7, height: 1.4 } },
+  { label: 'Crumpled paper', title: 'Flat facets that meet in sharp random folds', inputs: { design: 'crumpled paper', spacing: 12, height: 4 } },
+  { label: 'Hull panels', title: "A spaceship's plates, ribs, bolts and hatches", inputs: { design: 'hull panels', spacing: 8, height: 1.2, softness: 0.2 } },
+  { label: 'Penrose tiles', title: 'Two rhombs that fill the face without ever repeating', inputs: { design: 'Penrose tiles', spacing: 9, height: 1 } },
+  { label: 'Tangled cords', title: 'Cords that wander over and under each other', inputs: { design: 'tangle', spacing: 9, height: 2 } },
+  { label: 'Winding tubes', title: 'Quarter circles turned at random, as tubes', inputs: { design: 'arcs', spacing: 9, height: 2 } },
+]
 /** A texture's height when it is added, mm. */
 export const AMPLITUDE = 0.5
 const OPPOSITE: Record<string, string> = {
@@ -206,6 +252,17 @@ export function upstream(st: State, id: string) {
     for (const e of st.edges) if (e.target === n && !out.has(e.source)) { out.add(e.source); stack.push(e.source) }
   }
   return out
+}
+
+/** Hides what is shown of `part` beside `result`, which it would cover: the part itself, the import it was picked
+ *  from and, with `after`, everything else made from it (an older result, its Implicit Body). Says so in the log. */
+export function hideCovers(part: string, result: string, after = false) {
+  const st = useStore.getState()
+  const above = upstream(st, part)
+  const covers = st.visible.filter((id) => id !== result && (id === part || above.has(id) || (after && upstream(st, id).has(part))))
+  covers.forEach((id) => useStore.getState().toggleVisible(id))
+  const others = covers.filter((id) => id !== part)
+  if (others.length) st.addLog(`Hid ${others.join(', ')}, which would cover ${result} (the ○ on a card shows it again)`)
 }
 
 /** The ends of the supports-and-loads chains that the nodes `from` are in. */
@@ -510,8 +567,15 @@ type BuildChange = (c: FaceContext, slot: BodySlot, key: string, size: number | 
 
 /** Holes a face can get in one step: a Hole Pattern cut out of the shown body (Boolean Subtract) or, for
  *  raised shapes, joined to it (Union); settings from the presets of the same name. */
-interface HoleKind { label: string; title: string; through: boolean; op: string; inputs: Record<string, unknown>; edge?: Record<string, unknown> }
+interface HoleKind {
+  label: string; title: string; through: boolean; op: string; inputs: Record<string, unknown>; edge?: Record<string, unknown>
+  /** the pattern node, when it is not a Hole Pattern */
+  type?: 'pattern.grille'
+}
 const HOLES: HoleKind[] = [
+  { label: 'Mac Pro grille', title: 'Bowls cut from both sides of the wall that open into each other (Two-sided Grille): pick the front only',
+    through: true, op: 'implicit.subtract', type: 'pattern.grille',
+    inputs: { shape: 'round', profile: 'bowl', size: 10, spacing: 10.8, margin: 2 } },
   { label: 'Round holes', title: 'Round through holes, staggered', through: true, op: 'implicit.subtract',
     inputs: { shape: 'round', size: 4, layout: 'staggered', spacing: 6, margin: 2 } },
   { label: 'Honeycomb vents', title: 'Hexagonal through holes packed as a honeycomb', through: true, op: 'implicit.subtract',
@@ -534,7 +598,7 @@ const HOLES: HoleKind[] = [
 
 function holeEdit(c: FaceContext, slot: BodySlot, h: HoleKind, key: string): BodyChange {
   const chain: GraphEdit = {
-    add: [{ key: 'src', type: 'pattern.holes', inputs: { faces: key, ...h.inputs }, near: c.main.node },
+    add: [{ key: 'src', type: h.type ?? 'pattern.holes', inputs: { faces: key, ...h.inputs }, near: c.main.node },
       { key: 'new', type: h.op, inputs: h.edge ?? {}, near: slotAnchor(slot) }],
     links: [{ from: c.main.node, port: c.main.port, to: 'src', input: 'cad' }, { from: 'src', port: 'out', to: 'new', input: 'b' }],
     select: ['new'],
@@ -542,11 +606,29 @@ function holeEdit(c: FaceContext, slot: BodySlot, h: HoleKind, key: string): Bod
   return {
     edit: withSource(c.main, modifyEdit(slot, chain, { key: 'new', input: 'a' }, { key: 'new', port: 'out' })),
     fields: (ids) => [
-      { node: ids.src, port: 'shape' }, { node: ids.src, port: 'size' }, { node: ids.src, port: 'web' },
+      { node: ids.src, port: 'shape' }, ...(h.type ? [{ node: ids.src, port: 'profile' }] : []),
+      { node: ids.src, port: 'size' }, { node: ids.src, port: 'web' },
       { node: ids.src, port: 'length' }, { node: ids.src, port: 'spacing' },
-      ...(h.op === 'implicit.union' ? [{ node: ids.src, port: 'height' }] : h.through ? [] : [{ node: ids.src, port: 'depth' }]),
+      ...(h.op === 'implicit.union' ? [{ node: ids.src, port: 'height' }] : h.through && !h.type ? [] : [{ node: ids.src, port: 'depth' }]),
       { node: ids.src, port: 'margin' }, { node: ids.new, port: 'edge', label: 'Edges' }, { node: ids.new, port: 'radius', label: 'Edge size' },
     ],
+  }
+}
+
+/** A woven, scaled or tiled design on the faces in one step: a Relief Pattern into the shown body at `slot`,
+ *  its size and height smaller on a face too small for six of them side by side. */
+function reliefEdit(c: FaceContext, slot: BodySlot, r: ReliefKind, key: string, size: number | null): BodyChange {
+  const fit = size ? Math.min(1, size / (6 * r.inputs.spacing)) : 1
+  const scaled = (v: number) => (fit < 1 ? Number((v * fit).toPrecision(2)) : v)
+  const inputs = { faces: key, ...r.inputs, spacing: scaled(r.inputs.spacing), height: scaled(r.inputs.height) }
+  const chain: GraphEdit = {
+    add: [{ key: 'new', type: 'pattern.relief', inputs, near: slotAnchor(slot) }],
+    links: [{ from: c.main.node, port: c.main.port, to: 'new', input: 'cad' }],
+    select: ['new'],
+  }
+  return {
+    edit: withSource(c.main, modifyEdit(slot, chain, { key: 'new', input: 'body' }, { key: 'new', port: 'out' })),
+    fields: (ids) => ['design', 'spacing', 'strand', 'height', 'level', 'frame', 'gaps', 'randomness', 'seed'].map((port) => ({ node: ids.new, port })),
   }
 }
 
@@ -717,9 +799,9 @@ export function faceMenu(hit: FaceHit, info: FaceInfo | null, ctx: MenuContext):
       const size = !h.targets || h.targets.length < 2 ? (i ? Math.sqrt(i.area) : null) : null
       const { edit, fields } = build(c2, slot2, keysFor(c2, everyCopy), size, path)
       const ids = apply(edit, label, {
-        text: (ids) => `${label} on ${facesLabel(c2)}: ${ids.src} → ${ids.new}` +
+        text: (ids) => `${label} on ${facesLabel(c2)}: ${ids.src ? `${ids.src} → ` : ''}${ids.new}` +
           (slot2.consumers.length ? ` → ${slot2.consumers.map((k) => k.node).join(', ')}` : slot2.swap ? ' (shown)' : ''),
-        actions: (ids) => (ids.mask ? pickMore('mask')(ids) : pickMore('src')(ids)),
+        actions: (ids) => pickMore(ids.mask ? 'mask' : ids.src ? 'src' : 'new')(ids),
       })
       if (ids && !shift) s2.setQuickEdit({ node: ids.new, ...x.at, fields: fields(ids), title: `${label} on ${facesLabel(c2)}` })
     })
@@ -731,6 +813,8 @@ export function faceMenu(hit: FaceHit, info: FaceInfo | null, ctx: MenuContext):
   const textureItem = (t: TextureKind) =>
     changeItem(t.label, t.title, (c2, slot2, key, size) => textureEdit(c2, slot2, t, key, size))
   const holeItem = (h: HoleKind) => changeItem(h.label, h.title, (c2, slot2, key) => holeEdit(c2, slot2, h, key))
+  const reliefItem = (r: ReliefKind) =>
+    changeItem(r.label, `${r.title} (Relief Pattern)`, (c2, slot2, key, size) => reliefEdit(c2, slot2, r, key, size))
   const letterItem = (l: LetterKind) => changeItem(l.label, l.title, (c2, slot2, key, size, path) => letterEdit(c2, slot2, l, key, size, path),
     l.type === 'pattern.picture' ? () => useBrowser.getState().open({ mode: 'open', exts: PICTURE_EXTS, title: 'Choose the picture', initial: '' }) : undefined)
 
@@ -756,6 +840,16 @@ export function faceMenu(hit: FaceHit, info: FaceInfo | null, ctx: MenuContext):
           size: c.targets.length === 1 && info ? Math.sqrt(info.area) : null }), {
           title: 'Step by step: these faces, the texture and its settings, where it fades, then smoothing or a shell',
           disabled: typeof slot === 'string' ? slot : editingReason(st),
+        }),
+        sep,
+        item('Woven and tiled', undefined, {
+          title: 'Weaves, scales, knitting, folded paper, tiles and lattices on these faces in one step (Relief Pattern)',
+          items: [header('With open gaps'), ...RELIEFS.filter((r) => r.inputs.level === 'sunk').map(reliefItem), header('On the surface'),
+            ...RELIEFS.filter((r) => r.inputs.level !== 'sunk').map(reliefItem)],
+        }),
+        item('Grown and random', undefined, {
+          title: 'Designs that never repeat, on these faces in one step: coral, cracks, basalt, wood, craters… (Relief Pattern; its Seed gives another one)',
+          items: GROWN.map(reliefItem),
         }),
         sep,
         ...TEXTURES.map(textureItem), header('Shapes'), ...SHAPE_TEXTURES.map(textureItem),

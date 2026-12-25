@@ -1,0 +1,22 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "The flower of life: six-petalled flowers. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "petals",
+        "spacing": 12.0,
+        "height": 1.5
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Three-armed stars woven over and under each other round open three-sided gaps, sunk into a plain frame. Connect your CAD bodies to Faces of and your part to Body, pick the faces, then show it.",
+  "nodes": [
+    {
+      "id": "relief",
+      "type": "pattern.relief",
+      "inputs": {
+        "faces": "",
+        "design": "trefoil weave",
+        "spacing": 10.0,
+        "height": 1.5,
+        "level": "sunk",
+        "frame": 3.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    }
+  ]
+}

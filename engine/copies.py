@@ -180,14 +180,19 @@ def place(mesh, chosen, part, up="auto", base="bottom centre", layout="staggered
         most = max(float(size_scale), 0.0)
     tall = float(((np.concatenate([np.asarray(b.vertices) for b in part]) - point) @ basis[2]).max())
     height = max(tall * most + float(lift), 0.0)   # how far each copy stands out of the surface
+    # (the border is points up to 0.25 mm apart: a footprint's corner could reach half of that between two)
+    slack = 0.5 * H._border_spacing(width)
+    # the layout starts where the most of them stand whole on the face, by their footprints and what
+    # _shrink_to_edges makes of them (in cells their size is not known yet: by the circle around them)
+    trials = [float(np.max(margin + reach * most))] if inset is not None else \
+        [H._Trial([P2.Shape("voronoi", width)], margin, cell=reach * max(most, 1e-3), trim=(EDGE_TRIM, slack))]
     parts = []
     for face, tri, corner_uv, period, name, flat in H._frames(holes, V, Fc, ids, uv, surfaces, chosen, join, check):
         if check is not None:
             check()
         found = H._face_holes(holes, face, V, Fc[tri], corner_uv, period, layout, sx, sy, axis, angle, offset,
                               randomness, seed, None, check, alternate, None, name=name, flat=flat, girth=girth,
-                              footprint=reach * most, margin=margin, height=height,
-                              clear=float(np.max(margin + reach * most)),
+                              footprint=reach * most, margin=margin, height=height, trials=trials,
                               anchor=H._largest_face(V, Fc, ids, tri) if flat else None)
         if found is not None:
             parts.append(found)
@@ -265,9 +270,7 @@ def place(mesh, chosen, part, up="auto", base="bottom centre", layout="staggered
         holes.cells = np.repeat(hull[None], len(holes), axis=0)
 
     border = H._border_points(V, Fc, ids, np.isin(ids, chosen), width)
-    # (the border is points up to 0.25 mm apart: a footprint's corner could reach half of that between two)
-    at_edges = _shrink_to_edges(holes, border, margin, edges == "shrink",
-                                slack=0.5 * float(np.clip(width / 8, 0.02, 0.25)))
+    at_edges = _shrink_to_edges(holes, border, margin, edges == "shrink", slack=slack)
     near_border = H._near_border(holes, border, margin)
     holes.take(~near_border)
     crowding, shrunk = np.zeros(len(holes), dtype=bool), 0

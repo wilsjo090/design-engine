@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { useStore } from '../store'
@@ -73,7 +74,8 @@ export function NodePalette({ x, y, filter, onPick, onPickPreset, onClose }: {
   let lastCategory = ''
   const pick = (item: Item) => (item.preset ? onPickPreset(item.preset) : onPick(item.type!))
 
-  return (
+  // (on the document: a fixed box inside a pane with a blurred background is placed from the pane, not the window)
+  return createPortal(
     <div className="palette-backdrop" onMouseDown={onClose} onContextMenu={(e) => { e.preventDefault(); onClose() }}>
       <div className="palette" style={{ left, top }} onMouseDown={(e) => e.stopPropagation()}>
         <input ref={inputRef} value={query} placeholder="Search nodes and presets…" onChange={(e) => setQuery(e.target.value)}
@@ -112,6 +114,5 @@ export function NodePalette({ x, y, filter, onPick, onPickPreset, onClose }: {
           {items.length === 0 && <div className="palette-empty">No matching nodes</div>}
         </div>
       </div>
-    </div>
-  )
+    </div>, document.body)
 }

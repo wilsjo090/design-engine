@@ -4,10 +4,14 @@ import { api, claimEngine, connectEvents, startRun } from './api'
 import { useStore, waitsForFile } from './store'
 import { FileBrowser } from './components/FileBrowser'
 import { LogPanel } from './components/LogPanel'
+import { StartCard } from './components/StartCard'
 import { NodeEditor } from './components/NodeEditor'
 import { NodeLibrary } from './components/NodeLibrary'
 import { RecoveryBanner, Toolbar, openRecipe, saveRecipe, useAutosave } from './components/Toolbar'
 import { Viewport } from './components/Viewport'
+import { Inspector } from './components/Inspector'
+import { Icon } from './components/Icon'
+import { CARRIED, STAGE, isSwitching } from './look'
 
 /** Re-run the preview shortly after the last change, when Auto is on. */
 function useAutoRun() {
@@ -98,6 +102,48 @@ function useSplit() {
   return { split, startDrag }
 }
 
+/** Stage: hides the graph, gives it a share of the window (drag its top edge), or the window while the part moves to
+ *  a small view beside it. */
+function SheetTabs() {
+  const [mode, setMode] = useState<'' | 'closed' | 'full'>('')
+  const put = (m: '' | 'closed' | 'full') => {
+    const d = document.documentElement.dataset
+    if (m) d.sheet = m
+    else delete d.sheet
+    setMode(m)
+    window.dispatchEvent(new Event('sheet'))
+  }
+  // picking faces, placing a shape and the wizards need the part: it comes back for that, and the graph after
+  const needsPart = useStore((s) => !!(s.picking || s.placing))
+  const was = useRef(false)
+  useEffect(() => {
+    if (needsPart && mode === 'full') { was.current = true; put('') }
+    if (!needsPart && was.current) { was.current = false; put('full') }
+  }, [needsPart])   // eslint-disable-line react-hooks/exhaustive-deps
+  const drag = (e: React.PointerEvent) => {
+    const move = (ev: PointerEvent) => {
+      const share = Math.min(0.72, Math.max(0.18, (window.innerHeight - 16 - ev.clientY) / (window.innerHeight)))
+      document.documentElement.style.setProperty('--sheet', `${(share * 100).toFixed(1)}%`)
+      window.dispatchEvent(new Event('sheet'))
+    }
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up)
+    e.preventDefault()
+  }
+  return (
+    <>
+      {mode === '' && <div className="sheet-edge" title="Drag: more or less room for the graph" onPointerDown={drag} />}
+      <div className="sheet-tabs">
+        <button className="sheet-tab" title={mode === 'closed' ? 'Show the graph' : 'Hide the graph'} onClick={() => put(mode === 'closed' ? '' : 'closed')}>
+          <Icon name="tidy" /><span>Graph</span><Icon name="chevron" size={14} /></button>
+        {mode !== 'closed' && <button className="sheet-tab sheet-size" onClick={() => put(mode === 'full' ? '' : 'full')}
+          title={mode === 'full' ? 'The part fills the window again' : 'The graph fills the window, the part stays in a small view beside it'}>
+          <Icon name={mode === 'full' ? 'close' : 'fit'} size={14} /><span>{mode === 'full' ? 'Back to the part' : 'Large graph'}</span></button>}
+      </div>
+    </>
+  )
+}
+
 export default function App() {
   const catalog = useStore((s) => s.catalog)
   const [error, setError] = useState('')
@@ -113,6 +159,10 @@ export default function App() {
       try {
         const cat = await api.catalog()
         useStore.getState().setCatalog(cat)
+        if (CARRIED) {   // (the look was just switched)
+          useStore.getState().loadRecipe(CARRIED.recipe, CARRIED.path, CARRIED.dirty)
+          return
+        }
         const recipes = await api.recipes()
         let last = ''
         try { last = localStorage.getItem('lastRecipe') ?? '' } catch { /* ignore */ }
@@ -138,7 +188,7 @@ export default function App() {
       if (mod && !typing && e.key.toLowerCase() === 'y') { e.preventDefault(); useStore.getState().redo() }
     }
     const onUnload = (e: BeforeUnloadEvent) => {
-      if (useStore.getState().dirty) e.preventDefault()
+      if (useStore.getState().dirty && !isSwitching()) e.preventDefault()
     }
     window.addEventListener('keydown', onKey)
     window.addEventListener('beforeunload', onUnload)
@@ -152,6 +202,9 @@ export default function App() {
     <ReactFlowProvider>
       <div className="app">
         <Toolbar onAddNode={() => setPaletteSignal((n) => n + 1)} />
+        {/* (rows of their own: over the panes they covered the library, the graph's and the 3D view's buttons) */}
+        <RecoveryBanner />
+        <InactiveBanner />
         <div className="main">
           <div className="editor-pane" style={{ flexBasis: `${split * 100}%` }}>
             <NodeLibrary />
@@ -161,10 +214,10 @@ export default function App() {
             </div>
           </div>
           <div className="divider" onMouseDown={startDrag} />
-          <div className="viewport-pane"><Viewport /></div>
+          <div className="viewport-pane"><Viewport />{STAGE && <StartCard />}</div>
+          {STAGE && <Inspector />}
+          {STAGE && <SheetTabs />}
         </div>
-        <RecoveryBanner />
-        <InactiveBanner />
         <FileBrowser />
       </div>
     </ReactFlowProvider>

@@ -1,12 +1,19 @@
 """Face pattern nodes: holes (and later raised or sunk textures) laid out on picked CAD faces
 (engine/holes.py, shapes and layouts in engine/pattern2d.py)."""
+import math
 import re
 
+import numpy as np
+
 from .. import copies as C
+from .. import designs as D
 from .. import facemask
 from .. import fields as F
+from .. import grille as G
 from .. import holes as H
+from .. import offset_faces as OF
 from .. import pattern2d as P2
+from .. import relief as R
 from .core import GraphError, Many, Port, check_cancel, node, report_message, report_progress
 from .nodes import MAX_COPIES
 
@@ -232,7 +239,10 @@ def hole_pattern(cad, faces, apply, shape, sides, size, length, corner_radius, r
             doc="chosen faces = shapes on the faces you pick; all other faces = on every face except those."),
        _JOIN_PORT,
        *_SHAPE_PORTS,
-       Port("softness", "number", 0.5, unit="mm", zero="straight",
+       Port("profile", "text", "flat", choices=list(H.PROFILES),
+            doc="flat = flat tops. dome = every shape round like a rivet or, with a negative Height, a golf ball's "
+                "dimple (on Voronoi cells: cobblestones). pyramid = every shape rises to a point or a ridge."),
+       Port("softness", "number", 0.5, unit="mm", zero="straight", when={"profile": ["flat"]},
             doc="Width of each shape's sloped side, mm, inside its outline: the base keeps the shape's Size, the top "
                 "is this much smaller all round. 0 = straight sides (they come out as steps of one voxel)."),
        Port("invert", "text", "no", choices=["no", "yes"],
@@ -252,7 +262,8 @@ def hole_pattern(cad, faces, apply, shape, sides, size, length, corner_radius, r
                           "(dimples).")])
 def surface_pattern(cad, faces, apply, shape, sides, size, length, corner_radius, rotation, layout, spacing, align,
                     angle, offset_u, offset_v, margin, softness, invert, band, size_scale, web=1.0, randomness=0.0,
-                    seed=0, min_size=0.0, morph_to="none", morph=0.5, alternate="none", join="tangent"):
+                    seed=0, min_size=0.0, morph_to="none", morph=0.5, alternate="none", join="tangent",
+                    profile="flat"):
     """A texture of whole shapes laid out on picked CAD faces: studs, tiles, dimples, a raised
     honeycomb. Gives 0..1: connect it to a Texture node, which puts it on the part with a height in
     mm. Same shapes and layouts as Hole Pattern, so the two line up; shapes that would be cut by the
@@ -264,6 +275,8 @@ def surface_pattern(cad, faces, apply, shape, sides, size, length, corner_radius
         raise GraphError("Band must be greater than 0")
     if invert not in ("no", "yes"):
         raise GraphError("Invert must be no or yes")
+    if profile not in H.PROFILES:
+        raise GraphError(f"Profile must be one of: {', '.join(H.PROFILES)}")
     turned = rotation if isinstance(rotation, F.Field) else None
     outline = shape_from(shape, sides, size, length, corner_radius, 0.0 if turned is not None else rotation, web)
     second = second_shape(morph_to, sides, size, length, corner_radius, 0.0 if turned is not None else rotation, web)
@@ -271,12 +284,12 @@ def surface_pattern(cad, faces, apply, shape, sides, size, length, corner_radius
         found = H.place(cad, chosen, outline, layout, spacing, align, angle, (offset_u, offset_v), margin,
                         size_scale=size_scale, rotation=turned, check=check_cancel, surface=True,
                         randomness=randomness, seed=seed, min_size=min_size, morph_to=second, morph=morph,
-                        alternate=alternate, join=join)
+                        alternate=alternate, join=join, tapering=profile != "flat")
     except H.HoleError as err:
         raise GraphError(str(err)) from err
     for text, level in found.lines:
         report_message(text, level)
-    out = H.relief(found, softness, band)
+    out = H.relief(found, softness, band, profile)
     out.surface_band = float(band)
     if invert == "yes":  # the web: 1 on the chosen faces (fading in at their edge) except on the shapes
         ids = facemask.cad_faces(cad)
@@ -284,6 +297,227 @@ def surface_pattern(cad, faces, apply, shape, sides, size, length, corner_radius
         out = on_faces * (1 - out)
         out.extent = on_faces.extent
     out.note = card_note(found, "shapes")
+    return out
+
+
+_STRANDED = [name for name, d in D.DESIGNS.items() if d.strand]
+_GAPPED = [name for name, d in D.DESIGNS.items() if d.gaps is not None]
+_STEPPED = [name for name, d in D.DESIGNS.items() if d.steps]
+_RANDOM = [name for name, d in D.DESIGNS.items() if d.random]
+_VARIED = [name for name, d in D.DESIGNS.items() if d.vary]
+GAPS = ("cut at the edge", "whole only", "closed")
+MOST_TILES = 500    # Spacings: tiles that never repeat are laid all over the faces beforehand (at this many 160 MB)
+MIN_GAP = 0.5       # mm: gaps narrower than this are left closed
+_ALIGN_PORTS = [p for p in _SHAPE_PORTS if p.name in ("align", "angle", "offset_u", "offset_v")]
+
+
+@node("pattern.relief", "Relief Pattern", PATTERNS,
+      [Port("body", "implicit", doc="The part: Implicit Body from CAD Body of the CAD body below, or the part after "
+                                    "other changes."),
+       Port("cad", "cad", label="Faces of", doc="The CAD body the faces are on, the one the part is made from (e.g. "
+                                                 "the Import STEP's bodies): Pick shows it."),
+       Port("faces", "faces", "", doc="The CAD faces the design goes on. Click Pick, then click faces in the 3D view "
+                                      "(Ctrl+drag paints over several, Shift+click adds every face joined "
+                                      "tangentially). Face numbers or names of saved selections. With open gaps pick "
+                                      "one side of a wall, not both."),
+       Port("apply", "text", "chosen faces", choices=list(facemask.APPLY), label="Apply to", advanced=True,
+            doc="chosen faces = the design on the faces you pick; all other faces = on every face except those."),
+       _JOIN_PORT,
+       Port("design", "text", "trefoil weave", choices=list(D.DESIGNS),
+            doc="; ".join(f"{name}: {d.what}" for name, d in D.DESIGNS.items()) + "."),
+       Port("spacing", "number", 10.0, unit="mm", doc="The size of the design, mm: from one strand, star, scale or "
+                                                      "stitch to the next."),
+       Port("strand", "number", 0.0, unit="mm", zero="auto", when={"design": _STRANDED},
+            doc="How wide the strands, wires or bars are, mm (star and cross: the groove between the tiles; petals: the "
+                "outline; brain coral, fingerprint: the ridges; leaf veins: the thickest veins; cracked earth: the cracks; "
+                "hull panels, Penrose tiles: the grooves). Narrower strands leave wider gaps. auto = what suits the design "
+                "at this Spacing."),
+       Port("height", "number", 1.5, unit="mm", doc="mm between the design's lowest and highest points."),
+       Port("level", "text", "raised", choices=list(R.LEVELS),
+            doc="raised = the design stands out of the faces. sunk = it is carved into them: its highest points are "
+                "level with the faces, and with a Frame it lies in a window (the wall gets thinner by Height)."),
+       Port("frame", "number", 2.0, unit="mm", zero="none",
+            doc="A plain frame this wide is left along the border of the faces, mm; the design is cut off cleanly at "
+                "it. none = the design runs to the border (right for a face that already lies in a recess)."),
+       Port("gaps", "text", "cut at the edge", choices=list(GAPS), when={"design": _GAPPED},
+            doc="The gaps between the strands go through the wall: cut at the edge = also the ones the frame cuts "
+                "into; whole only = those stay closed; closed = none go through. Gaps under 0.5 mm wide stay closed."),
+       Port("softness", "number", 0.3, unit="mm", zero="straight", when={"design": _STEPPED},
+            doc="How wide the slope is where one strand or scale dives under the next, mm. straight = a sheer step."),
+       Port("invert", "text", "no", choices=["no", "yes"], advanced=True,
+            doc="yes = high and low swapped (a mould of the design)."),
+       Port("fade", S, 1.0, slider=(0, 1),
+            doc="Where the design goes: connect a Face Mask (1 on its faces, fading to 0 off them), a Smooth Step or any "
+                "0..1 field; the height is multiplied by it, and every gap's size by its value at the gap's middle: "
+                "where it is 0 the face stays plain and whole."),
+       *_ALIGN_PORTS,
+       Port("randomness", "number", 0.7, slider=(0, 1), when={"design": _VARIED},
+            doc="How irregular a grown design is: 0 = even (straight lines, regular cells, columns all as high), 1 = wild."),
+       Port("seed", "int", 0, when={"design": _RANDOM}, doc="Change it for another random pattern. Every face gets one of "
+                                                             "its own.")],
+      [Port("out", "implicit", doc="The part with the design on it, gaps cut. Mesh it, or change it further."),
+       Port("pattern", S, doc="The design alone, 0..1 on the faces (0 elsewhere and on the frame): for a Texture, or "
+                              "to vary something else by it."),
+       Port("holes", "implicit", doc="The gaps as a body (with Gaps: closed too), to cut something else with.")])
+def relief_pattern(body, cad, faces, design, spacing, strand, height, level, frame, gaps, softness, apply="chosen faces",
+                   join="tangent", invert="no", fade=1.0, align="as in CAD", angle=0.0, offset_u=0.0, offset_v=0.0,
+                   seed=0, randomness=0.7):
+    """Woven, scaled, tiled and grown designs on picked CAD faces: strands that go over and under each other, with
+    open gaps between them, fish scales, knitting, Japanese lattices, and ones that never repeat: brain coral,
+    cracked earth, basalt, wood grain, a spaceship's hull. They follow curved faces, close around cylinders and end
+    cleanly at a plain frame."""
+    for name, value, choices in (("Design", design, D.DESIGNS), ("Level", level, R.LEVELS), ("Gaps", gaps, GAPS),
+                                 ("Invert", invert, ("no", "yes"))):
+        if value not in choices:
+            raise GraphError(f"{name} must be one of: {', '.join(choices)}")
+    if min(height, frame, softness, strand) < 0:
+        raise GraphError("Height, Frame, Softness and Strand must be 0 or more")
+    if spacing <= 0:
+        raise GraphError("Spacing must be greater than 0")
+    if not 0 <= randomness <= 1:
+        raise GraphError("Randomness must be between 0 and 1")
+    kind = D.DESIGNS[design]
+    chosen = chosen_faces(cad, faces, apply)
+    nothing = F._lift(0.0)
+    if not chosen:
+        report_message("Relief Pattern: no faces chosen")
+        return {"out": body, "pattern": nothing, "holes": F._lift(1.0)}
+    placed = {"align": align, "angle": angle, "offset": (offset_u, offset_v), "join": join}
+    try:
+        chart = R.Chart(cad, chosen, kind, spacing, check=check_cancel, **placed)
+    except H.HoleError as err:
+        raise GraphError(str(err)) from err
+    for text, says in chart.lines:
+        report_message(text, says)
+    patch = OF.Patch(cad, facemask.cad_faces(cad), chosen)
+    if not len(chart) or not len(patch):
+        return {"out": body, "pattern": nothing, "holes": F._lift(1.0)}
+    wide = strand if strand > 0 else kind.strand * spacing
+    if kind.strand and wide > kind.most * spacing:
+        report_message(f"Relief Pattern: a {design}'s strands can be at most {kind.most * spacing:.3g} mm wide at this "
+                       f"Spacing: {wide:g} mm was cut to that", "warning")
+        wide = kind.most * spacing
+    if not kind.closes and np.ptp(chart.xy, axis=(0, 1)).max() > MOST_TILES:
+        raise GraphError(f"Relief Pattern: the faces are over {MOST_TILES} Spacings long, too many {design}: use more Spacing")
+    if not kind.closes and chart.wrap.any():
+        report_message(f"Relief Pattern: {design} never repeat, so where the face closes around they meet in a seam. Offset "
+                       "U moves it")
+    look = {"strand": wide, "spacing": spacing, "softness": softness, "invert": invert == "yes", "seed": seed,
+            "vary": randomness}
+    band = max(2.0, height + 1.0)
+    pattern = R.relief(cad, chart, patch, design, band=band, margin=frame, fade=softness, **look)
+    out = body
+    if height > 0:
+        out = R.moved(body, cad, chart, patch, design, height, level, frame, fade, **look)
+    check_cancel()
+    samples = R.wall_samples(cad, patch, spacing)
+    wall = float(np.quantile(samples[1], 0.02)) if len(samples[1]) else math.inf
+    if level == "sunk" and height > 0 and wall - height < H.MIN_WEB:
+        report_message(f"Relief Pattern: the wall is {wall:.3g} mm thick: sunk {height:g} mm, "
+                       + (f"{wall - height:.2g} mm of it is left at the design's lowest points" if wall > height
+                          else "the design's lowest points go through it"), "warning")
+    note, cut, left = [design], None, 1.0
+    if kind.gaps is not None:
+        shape, places, cell = kind.gaps(wide / spacing, spacing)
+        over = height if level == "raised" else 0.0
+        if shape.size < MIN_GAP:
+            if gaps != "closed" and shape.size > 0:
+                note.append(f"gaps under {MIN_GAP:g} mm: closed")
+        elif gaps == "whole only":
+            try:
+                found = R.gaps_whole(cad, chosen, design, wide, spacing, frame, check=check_cancel, size_scale=fade,
+                                     min_size=MIN_GAP, **placed)
+            except H.HoleError as err:
+                raise GraphError(str(err)) from err
+            for text, says in found.lines:
+                report_message(text, says)
+            left = None if isinstance(fade, F.Field) or fade != 1.0 else 1.0     # (how many are left out is not known)
+            found.outer = found.outer + over
+            cut = H.cutter(found) if len(found) else None
+        else:
+            sizes = None
+            if isinstance(fade, F.Field) or fade != 1.0:
+                sizes = R.GapSizes(cad, chart, patch, design, wide, spacing, fade, MIN_GAP, check=check_cancel)
+                left = sizes.share
+            cut = R.gaps_cut(cad, chart, patch, design, wide, spacing, frame, over, samples=samples, sizes=sizes)
+        if cut is not None and gaps != "closed":
+            share = (left or 0.0) * shape.area() * len(places) / (cell[0] * cell[1] * spacing * spacing)
+            note.append(f"gaps {'' if left == 1.0 else 'up to '}{shape.size:.2g} mm wide" + (f", {share:.0%} open" if left else ""))
+            if shape.size < H.MIN_HOLE:
+                report_message(f"Relief Pattern: gaps {shape.size:.2g} mm wide hardly print or clear of powder (under "
+                               f"{H.MIN_HOLE:g} mm)", "warning")
+            if len(samples[1]) and R.both_sides(patch, *samples):
+                report_message("Relief Pattern: faces on both sides of the same wall are chosen: their gaps do not line "
+                               "up and cut the wall to pieces. Pick one side, or set Gaps to closed", "warning")
+            out = F.subtract(out, cut)
+    fine = (wide if kind.strand else spacing / 4) / 6
+    report_message(f"Relief Pattern: for clean edges, mesh with a voxel of at most {fine:.2g} mm")
+    if out is not body:
+        out.note = "\n".join(note)
+    return {"out": out, "pattern": pattern, "holes": cut if cut is not None else F._lift(1.0)}
+
+
+@node("pattern.grille", "Two-sided Grille", PATTERNS,
+      [Port("cad", "cad", label="Body", doc="The CAD bodies the grille is cut into (the same bodies the part is made "
+                                              "from)."),
+       Port("faces", "faces", "", doc="The CAD faces of the grille's front. Click Pick, then click faces in the 3D "
+                                      "view. Pick one side of the wall only: the other side's hollows are found from "
+                                      "it. Face numbers or names of saved selections."),
+       Port("apply", "text", "chosen faces", choices=list(facemask.APPLY), label="Apply to", advanced=True,
+            doc="chosen faces = the grille on the faces you pick; all other faces = on every face except those."),
+       _JOIN_PORT,
+       Port("shape", "text", "round", choices=list(G.SHAPES), doc="The hollows' outline."),
+       Port("profile", "text", "bowl", choices=list(G.PROFILES),
+            doc="bowl = round-bottomed, as cut with a ball-nosed cutter (under other outlines the corners round out "
+                "towards the bottom). tapered = sloping sides and a flat floor. straight = pockets."),
+       Port("size", "number", 10.0, unit="mm", doc="The hollows' width, mm (across the flats of a square or hexagon)."),
+       Port("spacing", "number", 10.8, unit="mm", doc="Centre to centre on one side, mm. A little more than Size: the "
+                                                      "difference is the web between them."),
+       Port("layout", "text", "staggered", choices=list(G.LAYOUTS),
+            doc="staggered = a honeycomb, every hollow in front opening into three behind. grid = rows and columns, "
+                "every hollow opening into four."),
+       Port("depth", "number", 0.0, unit="mm", zero="auto",
+            doc="How deep the hollows go from each side, mm. Over half the wall they open into each other. auto = from "
+                "the wall's thickness, so that they open wide and a skin is left at their deepest."),
+       Port("margin", "number", 2.0, label="Edge Margin", unit="mm",
+            doc="Material kept between every hollow and the edge of the chosen faces, mm: hollows closer to it are left "
+                "out whole."),
+       Port("corner_radius", "number", 0.0, unit="mm", zero="sharp", when={"shape": ["square", "hexagon", "triangle"]},
+            doc="Rounds the outline's corners, mm."),
+       Port("size_scale", S, 1.0, unit="×", doc="Every hollow's size and depth times this, read on the chosen faces over "
+                                                "its middle: a number, or a field to fade the grille out (a Face Mask, a "
+                                                "Smooth Step, a Remap of Noise). Smaller hollows open less, then not at "
+                                                "all, and where it is 0 there are none."),
+       *_ALIGN_PORTS],
+      [Port("out", "implicit", doc="The hollows of both sides as a body: Boolean Subtract it from the part (A = the "
+                                   "part, B = this). Edge round or chamfer there breaks the webs' sharp edges.")])
+def two_sided_grille(cad, faces, shape, profile, size, spacing, layout, depth, margin, corner_radius=0.0,
+                     apply="chosen faces", join="tangent", align="as in CAD", angle=0.0, offset_u=0.0, offset_v=0.0,
+                     size_scale=1.0):
+    """A grille of hollows cut from both sides of a wall, the ones behind between the ones in front, so that they
+    open into each other: the look of the Mac Pro's front. Light and stiff, open to air, and it needs a wall
+    about as thick as half the hollows' size. Subtract the result from the part (Boolean Subtract)."""
+    chosen = chosen_faces(cad, faces, apply)
+    if margin < 0 or depth < 0:
+        raise GraphError("Edge Margin and Depth must be 0 or more")
+    try:
+        found = G.grille(cad, chosen, shape, profile, size, spacing, layout, depth, margin, corner_radius, align,
+                         angle, (offset_u, offset_v), join, size_scale, check=check_cancel)
+    except (H.HoleError, ValueError) as err:
+        raise GraphError(str(err)) from err
+    for text, level in found.lines:
+        report_message(text, level)
+    if found.field is None:
+        out = F._lift(1.0)
+        out.note = "none placed"
+        return out
+    out = found.field
+    out.note = (f"{found.front} hollows in front, {found.back} behind, {found.depth:.3g} mm deep in {found.wall:.3g} mm\n"
+                + (f"openings {found.wide:.2g} mm wide, {found.share:.0%} open" if found.share > 0 else "not open")
+                + (" where they are largest" if isinstance(size_scale, F.Field) and found.share > 0 else ""))
+    if found.share <= 0:
+        report_message("Two-sided Grille: the hollows of the two sides do not open into each other: more Depth, a larger "
+                       "Size or less Spacing", "warning")
     return out
 
 

@@ -16,6 +16,7 @@ from .. import backend, facemask, trace
 from .. import fields as F
 from ..cache import load_topology, memory_limit, memory_room, save_topology
 from ..fea import analysis as FA
+from ..fea import folded as FO
 from ..fea import shape as SH
 from ..fea import strength as ST
 from ..fea import topology as T
@@ -146,6 +147,7 @@ def _normals_at(condition, points):
 
 _DIRECTED = [k for k in LOAD_KINDS if k != "pressure"]   # loads with a direction
 LOAD_UNITS = {"force": "N", "pressure": "MPa", "bearing": "N", "torque": "N·m"}   # of Amount, by kind
+CANCELS = 0.05   # x Amount: a force into (out of) faces that adds up to less than this is all but nothing
 
 
 def _faces_label(faces):
@@ -265,8 +267,14 @@ def load(cad, faces, kind, amount, direction, vector, add_to, offset="0, 0, 0"):
                                label=f"{float(amount):g} {unit} {kind + ' ' if kind in ('bearing', 'torque') else ''}"
                                      f"on {_faces_label(faces) or 'no faces'}")
         condition.check()  # the direction (a bearing load: that something faces it), now
+        cancels = kind == "force" and direction in ("into the face", "out of the face") and condition.area > 0 \
+            and np.linalg.norm(condition.resultant()) < CANCELS * abs(float(amount))
     except ConditionError as err:
         raise GraphError(str(err)) from err
+    if cancels:   # (an optimizer then left such a load in the air and blamed too little material)
+        report_message(f"{direction} adds up to no force on these faces: the pushes cancel all round a hole or on "
+                       "opposite faces. For a weight or a pull choose a Direction (e.g. -Z), for a pin or bolt in "
+                       "a hole the Kind bearing", "warning")
     return _with(add_to, condition)
 
 
@@ -781,6 +789,10 @@ def _nothing_left(state, strength=False):
             f"Stopped at Max iterations ({at}): raise it to go on.")
 
 
+FOLD_VOXEL = 0.5  # x fea.folded's k: the bars' samples while they are sized (0.33 drawn for good)
+FOLD_JOIN = 0.6   # x fea.folded's opening corners: the fillet its bars join pads and Keep with, at least
+FOLD_SLEEVE = 0.5 # x its wall: the fillet between a hole's tube on through the hollow and its rings
+FOLD_INNER = 0.1  # Joints folded: with more than this share of the members' length on walls inside the part, not drawn
 BAR_COVER = 1.0   # mm: in walls, a bar's outer face lies this far (and the edge's size) outside the design space's
 BAR_ENDS_STAY = True   # a member laid in its plane keeps its ends in a boss or Keep there, bending to them
 BAR_FILLET = 0.4  # x a bar's width: its fillets' radius where it joins others, when that is more than Fillet
@@ -905,6 +917,66 @@ def _picogk_bars(a, b, normal, width, width_b, thick, member, joints, radius, ed
     return F.body_from_mesh(mesh, FILLET_SIZE * float(radius) + float(edge) + 1.0)
 
 
+def _members_on_grid(made, space, avoid, fixed):
+    """What bars are traced from, on every second sample of the smoothed members `made` (`T.density_field`): the
+    samples' grid, their voxel, the design space's distance (mm, negative in it), where the members are, and the
+    distance to the fixed bodies (the bosses and Keep; 1 everywhere without any)."""
+    values = made.values[::2, ::2, ::2]
+    voxel = 2.0 * float(made.voxel)
+    grid = Grid.block(np.asarray(made.start, dtype=np.float64), voxel, (0, 0, 0), values.shape)
+    xp = backend.cupy() if backend.use_gpu_for(values.size) else np
+    read = lambda field: backend.to_host(F.Context(grid, xp=xp).eval_full(field))
+    try:
+        inside = read(space).astype(np.float32)
+        members = (values < 0) & (inside < 0)
+        if avoid is not None:
+            members &= read(avoid) >= 0
+        depth = read(fixed).astype(np.float32) if fixed is not None else np.ones(values.shape, dtype=np.float32)
+    finally:
+        if xp is not np:
+            backend.release_gpu_memory()
+    return grid, voxel, inside, members, depth
+
+
+def _folding(made, design, space, avoid, fixed, keep_body, conditions, reach, walls, least, mirror=()):
+    """Joints folded (`fea.folded`): the smoothed members `made` traced and laid on the design space's rounded skin:
+    (the drawing, fell_apart(body)), or (None, why not): "none" when there is no member to trace, else the reason in
+    words. `design`: the design space's CAD bodies (None: it is not all CAD), `walls`: Walls (0: measured from the
+    bodies). `fell_apart`: whether the finished body is in more pieces than the members were."""
+    from ..fea import bars as B
+    if not design:
+        return None, "it needs a CAD body as the design space (it reads the walls from the body's faces)"
+    grid, voxel, inside, members, depth = _members_on_grid(made, space, avoid, fixed)
+    if not members.any():
+        return None, "none"
+    held = depth < 0
+    start = np.asarray(made.start, dtype=np.float64)
+
+    def in_fixed(points):
+        at = np.rint((np.asarray(points) - start) / voxel).astype(np.int64)
+        return held[tuple(np.clip(at, 0, np.asarray(held.shape) - 1).T)]
+    net = B.trace(members | held, held, start, voxel, size=0.0, least=float(least), cancel=check_cancel,
+                  settle=_settler(held, start, voxel), thick=float(walls) if walls > 0 else float(least), follow=True)
+    # (follow: along the members' own lines. Straight within a share of their width, a wide one cut an edge of the
+    # part through its hollow)
+    for axis, plane in mirror:
+        net = B.mirrored(net, axis, plane)
+    if not len(net.a):
+        return None, "none"
+    try:
+        drawing = FO.Drawing(design, net, conditions, in_fixed, walls, least, reach, keep_body, check_cancel)
+    except FO.Unfit as err:
+        return None, str(err)
+    if drawing.inner > FOLD_INNER * (drawing.inner + float(drawing.length.sum())):
+        return None, (f"{drawing.inner:.0f} mm of its members lie on walls inside the part, and only its outside is "
+                      f"one sheet to fold round")
+    count = lambda solid: ndimage.label(solid, structure=np.ones((3, 3, 3), dtype=bool))[1]
+
+    def fell_apart(body):
+        return count((F.Context(grid).eval_full(body) < 0) | held) > count(members | held)
+    return drawing, fell_apart
+
+
 def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shape, mirror=(), follow=True,
           joints="lofted", section="square"):
     """Members as bars (`fea.bars`): the smoothed members `made` (`T.density_field`) traced into straight bars
@@ -925,20 +997,7 @@ def _bars(made, space, avoid, fixed, size, least, walls, fillet, edge, edge_shap
     bars and a convex node per joint, every inside corner rounded by the middle fillet, `_picogk_bars`); with it
     `section` square or round (round beams of the same area)."""
     from ..fea import bars as B
-    values = made.values[::2, ::2, ::2]
-    voxel = 2.0 * float(made.voxel)
-    grid = Grid.block(np.asarray(made.start, dtype=np.float64), voxel, (0, 0, 0), values.shape)
-    xp = backend.cupy() if backend.use_gpu_for(values.size) else np
-    read = lambda field: backend.to_host(F.Context(grid, xp=xp).eval_full(field))
-    try:
-        inside = read(space).astype(np.float32)      # mm, negative in the design space
-        members = (values < 0) & (inside < 0)
-        if avoid is not None:
-            members &= read(avoid) >= 0
-        depth = read(fixed).astype(np.float32) if fixed is not None else np.ones(values.shape, dtype=np.float32)
-    finally:
-        if xp is not np:
-            backend.release_gpu_memory()
+    grid, voxel, inside, members, depth = _members_on_grid(made, space, avoid, fixed)
     if not members.any():
         return None, "none"
     held = depth < 0
@@ -1385,12 +1444,28 @@ def _result_keys(key, state, smoothing=T.SMOOTHING, check=None, skin=2.0, trim=T
                 check[1].key if check else None, bool(trim) and check is not None, float(skin))
     memo_key = (*base_key, float(fillet), float(even), float(edge), str(edge_shape), str(members_as), float(bar_size),
                 str(bar_form), str(bar_joints), str(bar_section))
+    if members_as == "bars" and bar_joints == "folded":
+        memo_key += (FO.identity(),)
+        if bar_size <= 0:      # (the widths Optimize sized them to, if it has)
+            saved = load_topology(_sizes_key(memo_key))
+            memo_key += (len(saved["w"]) if saved is not None else 0,)
     return base_key, memo_key
+
+
+def _sizes_key(memo_key):
+    """The key the widths of folded bars (Bar size auto) are saved by: of the result's own settings, without them."""
+    return "bars-" + F._digest("folded bars' widths", *memo_key)
+
+
+def _sizes_done(saved):
+    """Whether Optimize has sized the folded bars of a saved state of `fea.folded.sized`."""
+    return FO.sized_out(saved, FO.ROUNDS)
 
 
 def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None, min_thickness=0.0, check=None,
             skin=2.0, trim=True, fillet=0.0, members=None, even=0.0, axis=None, edge=0.0, edge_shape="round",
-            members_as="optimized", bar_size=0.0, walls=0.0, mirror=(), bar_form="follow", bar_joints="lofted", bar_section="square"):
+            members_as="optimized", bar_size=0.0, walls=0.0, mirror=(), bar_form="follow", bar_joints="lofted", bar_section="square",
+            design=None, run=False, hollow=None, own_avoid=None):
     """(body, density field, (note text, warnings) of its Static Analysis, that analysis' fields or
     None) of a saved state, kept for a few states. Members are at least the min thickness (automatic:
     MIN_MEMBER elements) after the smoothing, whatever it is. `check`: (conditions, material, detail)
@@ -1399,12 +1474,25 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
     the skin's bosses and Keep. `members(state)`: gives the members' field of a state saved without one
     (`T.members_field`), or None when it cannot. `even`: Even out (`T.even_out`, of the members only: not for a
     state without their field), `axis`: Extrude along's. `edge`: mm, the edges where the shape meets the
-    design space's faces rounded, or chamfered (`edge_shape`; `F.intersect_edged`). `bar_joints`, `bar_section`: `_bars`' joints and section."""
+    design space's faces rounded, or chamfered (`edge_shape`; `F.intersect_edged`). `bar_joints`, `bar_section`: `_bars`' joints and section.
+    `hollow`, `own_avoid`: the two bodies `avoid_body` is made of with Walls (`_hollow`'s, and Avoid's or None).
+    Joints folded: `design` (the design space's CAD bodies, or None) is what they are folded round, and `run`
+    (Optimize) sizes them by the part's own stress (`fea.folded.sized`), at the mass of the optimizer's own shape."""
     base_key, memo_key = _result_keys(key, state, smoothing, check, skin, trim, fillet, even, edge, edge_shape,
                                       members_as, bar_size, bar_form, bar_joints, bar_section)
-    if memo_key in _TOPO_RESULTS:
+    folded, trim_ = members_as == "bars" and bar_joints == "folded", trim
+    sizes_key = _sizes_key(memo_key[:-1]) if folded and bar_size <= 0 else None
+    sizes = load_topology(sizes_key) if sizes_key is not None else None
+    sizing = sizes_key is not None and run and check is not None and bool(state["done"]) and not _sizes_done(sizes)
+    if memo_key in _TOPO_RESULTS and not (sizing and _TOPO_RESULTS[memo_key][4].unsized):
         _TOPO_RESULTS.move_to_end(memo_key)
         return _TOPO_RESULTS[memo_key]
+    plain = None
+    if folded and check is not None and (trim or sizing):
+        # the optimizer's own shape first: its analysis finds the dead ends (drawn as bars they have other stresses)
+        # and its mass is what the bars are sized to
+        plain = _result(key, state, body, keep_body, smoothing, avoid_body, min_thickness, check, skin, trim, fillet,
+                        members, even, axis, edge, edge_shape, walls=walls, mirror=mirror)[4]
     g = state["grid"]
     origin, h = g[:3], float(g[3])
     density = state["density"]
@@ -1454,7 +1542,11 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
         out = F.sampled_body(made.values, made.start, made.voxel, made.bounds)
         made.metadata.pop("bars", None)
         made.metadata.pop("no_bars", None)
-        if members_as == "bars" and smooth is not None:
+        if folded and smooth is not None:
+            got = draw_folded(made)
+            if got is not None:
+                return made, *got
+        elif members_as == "bars" and smooth is not None:
             # the members drawn again as bars along their centre lines, joined to the same bosses and Keep
             bars, about = _bars(made, body, avoid_body, fixed, bar_size, 0.0 if bar_size > 0 else thinnest, walls,
                                 float(fillet), float(edge), edge_shape, mirror, follow=bar_form == "follow",
@@ -1474,6 +1566,12 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                     f = F.intersect_edged(f, -avoid_body, edge, bounds="first", edge=edge_shape)
                 return f if keep_body is None else F.union(f, keep_body)
             return made, cropped(out), out, lambda move: cropped(out - move)
+        # (bars in walls reach just past the hollow's face, their rims already broken: breaking the edge
+        # between two faces a hair apart left streaks along every bar)
+        return made, *finish(out, around, join, 0.0 if walls > 0 and "bars" in made.metadata else edge)
+
+    def finish(out, around, join, inner, avoid_body=avoid_body):
+        """(the body, it before the crop, rebuild(move)) of the members `out`."""
         # the members, then the bosses at supports and loads (true cylinders round holes and pins) and Keep,
         # each joined with the fillet; the design space crops it last. Cropped first, the members had the design
         # space's faces as their own, and where Keep is part of the design space (a plate over a web) those
@@ -1484,9 +1582,6 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
         if keep_body is not None:
             out = F.smooth_union(out, keep_body, join, 2)
             within = F.union(body, keep_body)
-        # (bars in walls reach just past the hollow's face, their rims already broken: breaking the edge
-        # between two faces a hair apart left streaks along every bar)
-        inner = 0.0 if walls > 0 and "bars" in made.metadata else edge
 
         def cropped(f):
             # (the edges this crop makes, where a member's side meets a face of the design space, can be rounded:
@@ -1497,8 +1592,100 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
             return f
         pre = out
         # (a move in must not take Keep away)
-        return made, cropped(pre), pre, lambda move: cropped(pre - move if keep_body is None else
-                                                             F.union(pre - move, keep_body))
+        return cropped(pre), pre, lambda move: cropped(pre - move if keep_body is None else
+                                                       F.union(pre - move, keep_body))
+
+    def draw_folded(made):
+        """`finish`'s three of the members `made` as folded bars (`_folding`), sized first when Optimize asks for it;
+        None when they cannot be drawn so (made.metadata["no_fold"] says why). Kept on the SSD: laying the bars out
+        and drawing them takes half a minute on a fine part."""
+        nonlocal sizes
+
+        def corner(k):      # (the radius of the bars' fillet to pads and Keep)
+            return max(float(fillet), FOLD_JOIN * FO.BEND * k)
+
+        def whole(values, start, voxel, rest, sleeves, k):
+            join = FILLET_SIZE * corner(k)
+            pads = T.skin_body(rest, reach, beyond=join) if rest and skin > 0 else None
+            out = F.sampled_body(values, start, voxel, body.bounds)
+            tubes, room = FO.tubes(sleeves)
+            if tubes is not None:
+                out = F.smooth_union(out, tubes, FILLET_SIZE * FOLD_SLEEVE * float(sleeves[sleeves[:, 10] > 0, 10].min()), 2)
+            avoid = avoid_body
+            if hollow is not None and room is not None:
+                avoid = F.subtract(hollow, room)
+                avoid = avoid if own_avoid is None else F.union(own_avoid, avoid)
+            return finish(out, pads, join, 0.0, avoid)
+
+        def drawn_key():
+            return "folded-" + F._digest("folded bars, drawn", *_result_keys(
+                key, state, smoothing, check, skin, trim_, fillet, even, edge, edge_shape, members_as, bar_size,
+                bar_form, bar_joints, bar_section)[1])
+        disk = ARRAY_CACHE.disk
+        if disk is not None and not sizing:
+            kept = disk.load(drawn_key())
+            if kept is not None:
+                one = FO.unpacked(kept)
+                every, rest = FO.holes(conds)
+                if len(every) == len(one.ringed):
+                    made.metadata["bars"] = SimpleNamespace(bars=one.bars, width=one.width, fillet=0.0)
+                    return whole(one.values, one.start, one.voxel, FO.left_over(every, rest, one.ringed), one.sleeves,
+                                 one.k)
+        report_progress(1, 3, "laying the bars on the walls")
+        drawing, apart = _folding(made, design, body, avoid_body, fixed, keep_body, conds, reach, walls, thinnest, mirror)
+        if drawing is None:
+            made.metadata["no_fold"] = apart
+            return None
+        drawing.skin.join = corner(drawing.skin.k)
+
+        def drawn(w, g, voxel=0.0):
+            one = drawing.draw(w, g, edge, edge_shape == "chamfer", voxel, check_cancel)
+            return one, whole(one.values, one.start, one.voxel, drawing.rest, drawing.sleeves(g), drawing.skin.k)
+        if sizing and plain is not None and plain.analysis is not None:
+            conditions_, material, detail = check
+            level = detail if detail == "draft" else "medium"
+            size_of = {}
+
+            def analysed(w, g, k):
+                step = f"sizing the bars, round {k + 1} of {FO.ROUNDS}"
+                report_progress(k, FO.ROUNDS, f"{step}: drawing them")
+                one, (out, _, _) = drawn(w, g, FOLD_VOXEL * drawing.skin.k)
+                res, _, wrong = _check(out, conditions_, material, level, h=size_of.get("h"),
+                                       progress=_solver_progress(f"{step}: analysing"))
+                if res is None:
+                    for text in wrong:
+                        report_message(f"Sizing the bars stopped: {text}", "warning")
+                    return None
+                r = res.report
+                size_of["h"] = r["h"]
+
+                def stress(points):
+                    grid = Grid.block(one.start, one.voxel, (0, 0, 0), one.values.shape)
+                    xp = backend.cupy() if backend.use_gpu_for(one.values.size) else np
+                    try:
+                        values = backend.to_host(F.Context(grid, xp=xp).eval_full(res.fields["stress"]))
+                    finally:
+                        if xp is not np:
+                            backend.release_gpu_memory()
+                    return values[tuple(np.rint((points - one.start) / one.voxel).astype(np.int64).T)]
+                return r["mass"], r["min_safety"], r["max_displacement"], stress, one
+            sizes = FO.sized(drawing, analysed, float(plain.analysis.report["mass"]), float(check[1].density), FO.ROUNDS,
+                             saved=sizes, save=lambda now: save_topology(sizes_key, **now), log=report_message,
+                             cancel=check_cancel)
+        w, g = drawing.widths(bar_size)
+        if sizes is not None and len(sizes["w"]) and sizes["w"].shape[1] == len(w):
+            best = int(sizes["best"])
+            w, g = sizes["w"][best], sizes["g"][best]
+        report_progress(2, 3, "drawing the bars")
+        one, got = drawn(w, g)
+        if apart(got[0]):
+            made.metadata["no_fold"] = ("drawn so it falls apart (its members are plates, or run where the walls "
+                                        "do not)")
+            return None
+        made.metadata["bars"] = SimpleNamespace(bars=len(w), width=(float(np.min(w)), float(np.max(w))), fillet=0.0)
+        if disk is not None and bool(state["done"]):
+            disk.save(drawn_key(), FO.packed(drawing, one, w, g))
+        return got
 
     # dead ends found before are on the SSD (each round of finding them is a smoothing and an analysis)
     trim = trim and check is not None
@@ -1507,14 +1694,17 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
                ("lying along", T.ALONG_AXIS, T.ALONG_LONG, T.ALONG_ROUND, T.ALONG_REACH, T.ALONG_SHORT, T.ALONG_FACE,
                 T.ALONG_FADE),
                "members" if smooth is not None else "sampled body", *((("even", float(even)),) if even else ()))
-    design = float((density >= 0.5).sum())
+    solid_cells = float((density >= 0.5).sum())
     cut = store.load(cut_key) if store is not None else None
+    if plain is not None and trim:
+        cut = plain.cut
     if cut is not None and cut.shape == density.shape:
         density = np.where(cut > 0, 0.0, density).astype(np.float32)
     else:
         cut = None
     # (minutes on a fine grid, after the last iteration: the card said iteration 94 / 125 all that time, and
     # the part looked stuck)
+    trim = trim and not folded
     stages = 3 if trim and cut is None else 2
 
     def analyse(out, step):
@@ -1550,7 +1740,7 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
     analysed = len(warnings)   # (the analysis' own warnings come first)
     trimmed, rho_key = "", f"{key}-{base_key[1]}-rho"
     if cut is not None and cut.any():
-        total, removed = int(cut.max()), float((cut > 0).sum()) / max(design, 1.0)
+        total, removed = int(cut.max()), float((cut > 0).sum()) / max(solid_cells, 1.0)
         trimmed = f"{total} dead end{'s' if total > 1 else ''} removed (-{100 * removed:.1f}% material)"
         rho_key += "-trimmed"
     added = float(made.metadata.get("thickened", 0.0))
@@ -1561,7 +1751,15 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
     if about is not None:
         low, high = about.width
         wide = f"{low:.2g} mm" if high - low < 0.05 else f"{low:.2g} to {high:.2g} mm"
-        tips = " · ".join(t for t in (tips, f"drawn as {about.bars} bar{'s' if about.bars != 1 else ''} {wide} wide") if t)
+        drawn_as = f"drawn as {about.bars} bar{'s' if about.bars != 1 else ''} {wide} wide"
+        if folded:   # (what was thickened or cut off the optimized shape is not in them)
+            grown, tips = "", ""
+            if plain is not None and plain.analysis is not None and analysis is not None:
+                drawn_as += (f", {analysis.report['mass']:.3g} g (the optimized shape "
+                             f"{plain.analysis.report['mass']:.3g} g)")
+        tips = " · ".join(t for t in (tips, drawn_as) if t)
+    elif made.metadata.get("no_fold", "none") != "none":
+        warnings = [*warnings, f"Joints folded: {made.metadata['no_fold']}. The optimized shape is shown"]
     elif members_as == "bars" and made.metadata.get("no_bars") == "stubs":
         warnings = [*warnings, "Members as bars: most of this part's members are about as short as they are wide (a "
                                "web, not a frame), so drawn as bars it is a tangle and the optimized shape is shown. "
@@ -1593,8 +1791,13 @@ def _result(key, state, body, keep_body, smoothing=T.SMOOTHING, avoid_body=None,
     # (what Shape optimization needs: `_fitted`)
     extra = SimpleNamespace(analysis=analysis, pre=pre, rebuild=rebuild, memo_key=memo_key, thinnest=thinnest,
                             within=body if keep_body is None else F.union(body, keep_body), reach=reach,
-                            keep=keep_body, avoid=avoid_body,
+                            keep=keep_body, avoid=avoid_body, cut=cut,
+                            unsized=sizes_key is not None and about is not None and not _sizes_done(sizes),
                             pieces=(trimmed, grown, tips), missed=missed, others=warnings[analysed:])
+    if sizing:   # (its key counts the rounds that sized it)
+        memo_key = _result_keys(key, state, smoothing, check, skin, trim_, fillet, even, edge, edge_shape,
+                                members_as, bar_size, bar_form, bar_joints, bar_section)[1]
+        extra.memo_key = memo_key
     _TOPO_RESULTS[memo_key] = (out, rho, checked, fields, extra)
     while len(_TOPO_RESULTS) > 4:
         _TOPO_RESULTS.popitem(last=False)
@@ -1856,19 +2059,25 @@ def _fitted(fit_key, out, extra, conditions, material, detail, target, lighten, 
                 "wall. The note's safety factor and deflection are of the bars. Changing it does not optimize "
                 "again."),
        Port("bar_form", "text", "follow", choices=["follow", "straight"], label="Bar form",
-            when={"members_as": ["bars"]},
+            when={"members_as": ["bars"], "bar_joints": ["lofted", "PicoGK"]},
             doc="follow = every bar keeps its member's form: it runs along the member's own centre line, "
                 "curved where the member is, and (with Bar size auto) swells and tapers as the member does, "
                 "wider towards a joint that carries more. straight = straight bars between the joints, each "
                 "of one width: the plainest frame."),
-       Port("bar_joints", "text", "lofted", choices=["lofted", "PicoGK"], label="Joints",
+       Port("bar_joints", "text", "lofted", choices=["lofted", "PicoGK", "folded"], label="Joints",
             when={"members_as": ["bars"]},
             doc="How the bars meet. lofted = in a part without Walls each bar is cut short of a joint and lofted "
                 "into every bar it meets, the joint's hollows filled; in Walls the bars are blended in the wall's "
                 "plane. PicoGK = the bars are straight-sided tubes and every joint a node with flat faces (the "
                 "convex hull of its bars' ends), joined by LEAP 71's PicoGK kernel, which rounds every inside "
                 "corner by the bars' fillet (out by the radius and back in): crisp bars with clean fillets. It "
-                "needs PicoGK's runtime (python tools/get_picogk.py). Changing it does not optimize again."),
+                "needs PicoGK's runtime (python tools/get_picogk.py). folded = for a part of thin walls (a hollow CAD "
+                "body, or Walls): the bars are not joined at all but cut as one outline out of the part's walls and "
+                "folded round their corners like sheet metal, with a ring round every hole that holds or loads the "
+                "part and an arc in every corner of an opening: a machined shell with bevelled openings (Edges sets "
+                "how big a bevel). Its faces are the walls' own, so Gap to faces is not kept. With Bar size auto, "
+                "Optimize also sizes the bars by the part's stress (up to 6 analyses) at the optimized shape's weight. "
+                "Changing it does not optimize again."),
        Port("bar_section", "text", "square", choices=["square", "round"], label="Section",
             when={"members_as": ["bars"], "bar_joints": ["PicoGK"]},
             doc="The bars' section with Joints PicoGK. square = straight-sided bars, their rims broken by Edges. "
@@ -1999,13 +2208,14 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
         raise GraphError("bar size must be 0 (automatic) or more (mm)")
     if bar_form not in ("follow", "straight"):
         raise GraphError("bar form must be follow or straight")
-    if bar_joints not in ("lofted", "PicoGK"):
-        raise GraphError("joints must be lofted or PicoGK")
+    if bar_joints not in ("lofted", "PicoGK", "folded"):
+        raise GraphError("joints must be lofted, PicoGK or folded")
     if bar_section not in ("square", "round"):
         raise GraphError("section must be square or round")
     if members_as == "bars" and bar_joints == "PicoGK" and bar_section == "round" and walls > 0:
         raise GraphError("Section round is not for Walls: a wall's bars are strips of the wall. Use square, or "
                          "Walls 0")
+    hollow, own_avoid = None, avoid_body
     if walls > 0:   # (an Avoid body like any other: in the topology key through its own)
         hollow = _hollow(space, float(walls), keep_body, conditions, float(skin), float(min_thickness))
         avoid_body = hollow if avoid_body is None else F.union(avoid_body, hollow)
@@ -2023,9 +2233,19 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
     # (how the result is made of a state: `_result`'s settings, and its keys)
     making = dict(check=(conditions, material, detail), skin=float(skin), trim=dead_ends == "remove",
                   fillet=float(fillet), even=float(even), edge=float(edge), edge_shape=edge_shape,
-                  members_as=members_as, bar_size=float(bar_size), bar_form=bar_form, bar_joints=bar_joints,
+                  members_as=members_as, bar_size=float(bar_size), bar_joints=bar_joints,
+                  bar_form="follow" if bar_joints == "folded" else bar_form,
                   bar_section=bar_section if bar_joints == "PicoGK" else "square")
     lighten = shape_opt == "strengthen and lighten"
+    folding = members_as == "bars" and bar_joints == "folded"
+    items = list(space) if isinstance(space, list) else [space]
+    design = items if all(hasattr(item, "faces") and hasattr(item, "vertices") for item in items) else None
+
+    def bars_left(state, key):
+        """Whether Optimize still has to size the folded bars of this state."""
+        if not folding or bar_size > 0 or not bool(state["done"]):
+            return False
+        return not _sizes_done(load_topology(_sizes_key(_result_keys(key, state, float(smoothing), **making)[1][:-1])))
 
     def fit_key(state, key):
         return _fit_key(_result_keys(key, state, float(smoothing), **making)[1], float(safety), lighten)
@@ -2039,7 +2259,7 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
     finished = None
     if state is not None and T.finished(state, max_iterations):
         finished = _nothing_left(state, strength)
-        if fit_left(state, key):   # (Optimize then runs Shape optimization)
+        if fit_left(state, key) or bars_left(state, key):   # (Optimize then runs Shape optimization, or sizes the bars)
             finished = None
         else:
             # (said before the result is built: minutes on a fine grid, with Optimize doing nothing a designer can see)
@@ -2091,7 +2311,16 @@ def topology(space, material, conditions, keep, min_thickness, skin, keep_body, 
     out, rho, (checked, warnings), fields, extra = _result(
         key, state, body, keep_body, float(smoothing), avoid_body, min_thickness, members=members_of,
         axis=T.extrude_axis(extrude), walls=float(walls),
-        mirror=[(a, 0.5 * float(body.bounds[0][a] + body.bounds[1][a])) for a in T.mirror_axes(symmetry)], **making)
+        mirror=[(a, 0.5 * float(body.bounds[0][a] + body.bounds[1][a])) for a in T.mirror_axes(symmetry)],
+        design=design, run=bool(compute), hollow=hollow, own_avoid=own_avoid, **making)
+    if folding and bool(state["done"]):
+        # (sized, or not to be: the walls are missing, or a width is typed)
+        finished = None if extra.unsized else finished or (_nothing_left(state, strength) if T.finished(
+            state, max_iterations) else None)
+        if compute and gap > 0:
+            report_message("Joints folded: Gap to faces is not kept, the bars' faces are the walls' own")
+        if extra.unsized:
+            checked = " · ".join(t for t in (checked, "press Optimize to size the bars by their stress") if t)
     fitted = None
     if fit and bool(state["done"]):
         # the finished part's surface moved round by round to its stress (`fea.shape`): on Optimize, saved, and

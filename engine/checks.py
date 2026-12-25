@@ -111,6 +111,18 @@ def _first_hit(mesh: wp.uint64, points: wp.array(dtype=wp.vec3), dirs: wp.array(
         sign[tid] = 0.0
 
 
+@wp.kernel
+def _distance(mesh: wp.uint64, points: wp.array(dtype=wp.vec3), dirs: wp.array(dtype=wp.vec3), max_t: float,
+              first: int, out: wp.array(dtype=float)):
+    """The distance from each point to the nearest triangle (max_t where none is within it)."""
+    tid = wp.tid() + first
+    q = wp.mesh_query_point_no_sign(mesh, points[tid], max_t)
+    if q.result:
+        out[tid] = wp.length(points[tid] - wp.mesh_eval_position(mesh, q.face, q.u, q.v))
+    else:
+        out[tid] = max_t
+
+
 def _cast(kernel, V, F, points, dirs, max_t, outputs=1):
     """Run a ray kernel for every (point, direction) against the mesh (V, F): on the GPU when it
     is enabled, else on Warp's CPU device in threads. Returns `outputs` float32 arrays. One at a
@@ -133,6 +145,7 @@ def _cast_now(kernel, V, F, points, dirs, max_t, outputs):
         wp.launch(kernel, dim=n, inputs=[mesh.id, p, d, float(max_t), 0, *outs], device=device)
         wp.synchronize_device(device)
         return [np.asarray(o.numpy(), dtype=np.float32) for o in outs]
+    kernel.module.load(wp.get_device(device))      # (once here: every thread below compiled it for itself, 5 s each)
     results = [np.empty(n, dtype=np.float32) for _ in range(outputs)]
     targets = [wp.array(r, dtype=float, device="cpu", copy=False) for r in results]
     threads = os.cpu_count() or 4
@@ -164,6 +177,11 @@ def ray_first_hit(V, F, points, dirs, max_t=100.0):
     """(distance, side) of the first triangle along each ray: distance -1 when none is within
     max_t; side +1 when the ray enters the part there, -1 when it leaves it."""
     return tuple(_cast(_first_hit, V, F, points, dirs, max_t, outputs=2))
+
+
+def distance(V, F, points, max_t=1e4):
+    """The distance from each point to the mesh's nearest triangle (float32 mm, unsigned; max_t beyond it)."""
+    return _cast(_distance, V, F, points, points, max_t)[0]
 
 
 # Member sections (Measure): the smallest closed cut through the middle of a member, its plane found by

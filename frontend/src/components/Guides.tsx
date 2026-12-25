@@ -99,6 +99,7 @@ function ShapeMesh({ shape, onSelect }: { shape: Shape; onSelect?: () => void })
   const pass = (xray: boolean) => {
     const material = (
       <meshStandardMaterial color={GUIDE_COLOR} transparent depthWrite={false} depthTest={!xray}
+        polygonOffset polygonOffsetFactor={-1} polygonOffsetUnits={-4}   // (over a body in the same place: stripes)
         opacity={xray ? (shape.selected ? 0.3 : 0.18) : (shape.selected ? 0.5 : 0.32)}
         roughness={0.6} metalness={0} side={THREE.DoubleSide} />
     )

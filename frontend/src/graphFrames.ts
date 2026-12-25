@@ -1,4 +1,5 @@
 import type { EngineEdge, EngineNode, GraphFrame } from './types'
+import { STAGE } from './look'
 
 /** Frames in the node graph: labelled boxes behind nodes (recipe `frames`; not the bar frames of Frame
  *  Optimization). Membership is by position: a node belongs to the smallest frame its middle lies in, a
@@ -23,8 +24,8 @@ export const FRAME_COLORS: Record<string, string> = {
 const NODE_W = 260, NODE_H = 200   // a node's size before React Flow has measured it
 const COL_GAP = 60, ROW_GAP = 28   // between columns and between nodes of a column (as tidyPositions)
 
-interface Box { x: number; y: number; w: number; h: number }
-const nodeBox = (n: EngineNode): Box =>
+export interface Box { x: number; y: number; w: number; h: number }
+export const nodeBox = (n: EngineNode): Box =>
   ({ x: n.position.x, y: n.position.y, w: n.measured?.width ?? NODE_W, h: n.measured?.height ?? NODE_H })
 /** the box as drawn: a folded frame is its title bar, at most a wide card's width */
 export const frameBox = (f: GraphFrame): Box =>
@@ -130,7 +131,7 @@ interface Unit { id: string; w: number; h: number; y: number; nodes: Set<string>
 
 /** Columns along the links among `units` (a link between nodes of two units links the units), each
  *  column as wide as its widest unit, ordered by where their inputs sit; positions from (0, 0). */
-function columns(units: Unit[], edges: EngineEdge[]) {
+function columns(units: Unit[], edges: EngineEdge[], pane?: { width: number; height: number }) {
   const unitOf = new Map<string, string>()
   for (const u of units) for (const n of u.nodes) unitOf.set(n, u.id)
   const links: [string, string][] = []
@@ -149,6 +150,14 @@ function columns(units: Unit[], edges: EngineEdge[]) {
     return (depth[id] = d)
   }
   units.forEach((u) => visit(u.id, new Set()))
+  if (STAGE) {
+    // a card stands just before the one it feeds (a load beside its load case, not in one tall column of all
+    // loads); what feeds many places stays where its own inputs put it
+    for (const u of [...units].sort((a, b) => depth[b.id] - depth[a.id])) {
+      const next = [...new Set(links.filter(([a]) => a === u.id).map(([, b]) => depth[b]))]
+      if (next.length && next.length <= 2) depth[u.id] = Math.max(depth[u.id], Math.min(...next) - 1)
+    }
+  }
   const cols: Unit[][] = []
   for (const u of units) (cols[depth[u.id]] ??= []).push(u)
   const placed: Record<string, { x: number; y: number }> = {}
@@ -165,6 +174,33 @@ function columns(units: Unit[], edges: EngineEdge[]) {
       y += u.h + ROW_GAP
     }
     x += Math.max(...col.map((u) => u.w)) + COL_GAP
+  }
+  if (pane && units.length) {
+    // a long graph runs in rows, as text does, when it can then be drawn bigger in its pane: every width a row could
+    // have is tried, each row being as high as its own columns
+    const list = cols.filter(Boolean).map((col) => ({ col, at: placed[col[0].id].x,
+      w: Math.max(...col.map((u) => u.w)), h: Math.max(...col.map((u) => placed[u.id].y + u.h)) }))
+    const rowsAt = (width: number) => {
+      const rows: (typeof list)[] = []
+      for (const c of list) {
+        const row = rows[rows.length - 1]
+        if (!row || c.at + c.w - row[0].at > width) rows.push([c])
+        else row.push(c)
+      }
+      const high = rows.map((r) => Math.max(...r.map((c) => c.h)) + 2 * COL_GAP)
+      const wide = Math.max(...rows.map((r) => r[r.length - 1].at + r[r.length - 1].w - r[0].at))
+      return { rows, high, size: Math.min(1, pane.width / wide, pane.height / high.reduce((p, q) => p + q, -2 * COL_GAP)) }
+    }
+    let best = rowsAt(Infinity)
+    for (const c of [...list].reverse()) {
+      const tried = rowsAt(c.at + c.w)
+      if (tried.size > (tried.rows.length > best.rows.length ? 1.2 : 1.02) * best.size) best = tried
+    }
+    let top = 0
+    best.rows.forEach((row, i) => {
+      for (const c of row) for (const u of c.col) placed[u.id] = { x: placed[u.id].x - row[0].at, y: placed[u.id].y + top }
+      top += best.high[i]
+    })
   }
   return placed
 }
@@ -197,7 +233,7 @@ export function tidyFrames(nodes: EngineNode[], edges: EngineEdge[], frames: Fra
       const [w, h] = f ? (f.folded ? [frameBox(f).w, FRAME_HEADER] : size[id]) : [nodeBox(byId.get(id)!).w, nodeBox(byId.get(id)!).h]
       return { id, w, h, y: f ? f.pos[1] : byId.get(id)!.position.y, nodes: nodesOf(id) }
     })
-    Object.assign(rel, columns(units, edges))
+    Object.assign(rel, columns(units, edges, STAGE && !container ? document.querySelector('.editor')?.getBoundingClientRect() : undefined))
     if (container) {
       const w = Math.max(0, ...units.map((u) => rel[u.id].x + u.w)), h = Math.max(0, ...units.map((u) => rel[u.id].y + u.h))
       size[container] = units.length

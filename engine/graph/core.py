@@ -1031,17 +1031,19 @@ class Evaluator:
         split = self.split if self.split is not None else SPLIT
         return bool(on_gpu) if split == "auto" else bool(split)
 
-    def _cpu_slots(self, need, cpu_need, active, items):
+    def _cpu_slots(self, need, cpu_need, active, items, new=0):
         """How many CPU workers a splitting map may use: the cores the GPU workers and this process leave,
         CPU_WORKERS_MAX at most (16 cores are full at ~14 working processes, and then each stage just takes
         longer: hex studs' block reductions took 49 ms each with 8 workers, 56 with 8 GPU + 6 CPU workers, 104
         with 8 + 12, meshing 17.4 and 17.2 s; the lamp's petals with 4 GPU workers 10.4 s with 10 CPU workers
         and with 12), and as many as fit in the memory still free under the limit beside the map's GPU workers
-        (`need` each): a new one CPU_WORKER_BYTES plus a stage (`cpu_need`), one already running a stage."""
+        (`need` each, `new`: how many of them start now, `_parallel_slots`): a new one CPU_WORKER_BYTES plus a
+        stage (`cpu_need`), one already running a stage."""
         pool = self._pool
         cores = (os.cpu_count() or 4) - active - 1
         have = pool.cpu_started()
-        room = min(memory_limit() - self.memory_in_use(), memory_room()) - active * need - have * cpu_need
+        room = min(memory_limit() - self.memory_in_use(), memory_room() - new * backend.GPU_WORKER_COMMIT)
+        room -= active * need + have * cpu_need
         more = max(0, int(room // (CPU_WORKER_BYTES + cpu_need)))
         # ... and new ones only in the RAM that is free now: CPU workers only speed a map up, and the limits above
         # allow paging out (commit room). The lamp's Final in the editor beside the user's other programs: 8 GPU
@@ -1078,9 +1080,10 @@ class Evaluator:
             os.environ["DESIGN_ENGINE_GPU"] = "1" if gpu else "0"  # inherited by the workers
             self._pool = StickyPool(self.workers)
             self._pool.gpu = gpu
-        active = slots = min(self._parallel_slots(need), self._pool.n)
+        active = slots = min(self._parallel_slots(need, gpu and uses_gpu), self._pool.n)
         if active < self._pool.n:
             self._notice(f"{title}: running {active} at a time to stay within the memory limit", node_id)
+        new = 0
         if gpu and uses_gpu:
             # Each worker that touches the GPU keeps a CUDA context (~0.8 GB of GPU memory with
             # its work): only as many as the card's free memory allows (workers 0..n-1, so the
@@ -1089,12 +1092,13 @@ class Evaluator:
             if n_gpu < active:
                 self._notice(f"{title}: {n_gpu} on the GPU at a time (limited by free GPU memory)", node_id)
             active = n_gpu
+            new = max(0, active - self._pool.gpu_contexts)
             self._pool.gpu_contexts = max(self._pool.gpu_contexts, active)
         # Items whose function ends in a CPU stage (stages.cpu_stage) hand it to CPU workers, so the few
         # GPU workers go on to their next item at once (started when the first stage is handed over).
         cpu = 0
         if self._splits(gpu and uses_gpu):
-            cpu = self._cpu_slots(need, need if cpu_need is None else cpu_need, active, len(arg_list))
+            cpu = self._cpu_slots(need, need if cpu_need is None else cpu_need, active, len(arg_list), new)
         # (memory: how many the memory limit allows; active: how many run, fewer when the GPU limits them;
         # cpu: CPU workers for the items' CPU stages, 0 = no split)
         trace.mark("map plan", items=len(arg_list), workers=self._pool.n, memory=slots, active=active,
@@ -1138,13 +1142,21 @@ class Evaluator:
                              f"can give out {commit_room() / gb:.1f} GB more). Close other programs, or use "
                              f"fewer triangles (Keep or Tolerance in Mesh from Implicit Body).")
 
-    def _parallel_slots(self, need):
+    def _parallel_slots(self, need, gpu=False):
         """How many items may run at once: as many workers as fit in the memory still free
-        under the limit, given what one item needs."""
+        under the limit, given what one item needs. `gpu`: on the GPU, where a worker that starts
+        also takes GPU_WORKER_COMMIT of what the PC can give out (without it 6 workers of 1.3 GB
+        were planned at 0.75 each, and the watchdog stopped the run at every try)."""
         if need <= 0:
             return self.workers
-        room = min(memory_limit() - self.memory_in_use(), memory_room())
-        return max(1, min(self.workers, int(room // need)))
+        commit = memory_room()
+        slots = int(min(memory_limit() - self.memory_in_use(), commit) // need)
+        pool = self._pool
+        running = pool.gpu_contexts if pool is not None else 0  # (theirs is committed already)
+        if gpu and slots > running:
+            more = backend.GPU_WORKER_COMMIT
+            slots = min(slots, max(running, int((commit + running * more) // (need + more))))
+        return max(1, min(self.workers, slots))
 
     @staticmethod
     def _normalise(ntype, result):

@@ -1,8 +1,14 @@
+/// <reference types="vite/client" />
 import type { ReactNode } from 'react'
 
 /** Small pictures (24 x 24) of choices that are easier to see than to read: a pattern's shapes and
- *  layouts and a frame's bar profiles. Keyed by input name, then by choice; a picker is shown only
- *  when every choice has one. */
+ *  layouts, a relief's designs and a frame's bar profiles. Keyed by input name, then by choice; a picker
+ *  is shown only when every choice has one. */
+
+/** Relief Pattern's designs, drawn from the designs themselves by tools/make_design_pictures.py. */
+const DESIGNS: Record<string, ReactNode> = Object.fromEntries(
+  Object.entries(import.meta.glob<string>('../assets/designs/*.png', { eager: true, query: '?url', import: 'default' }))
+    .map(([path, url]) => [path.split('/').pop()!.replace('.png', ''), <image href={url} width={24} height={24} />]))
 
 /** A regular polygon's points: `n` corners on radius `r` around (cx, cy), the first at `turn` degrees
  *  from straight up. */
@@ -51,8 +57,14 @@ const LAYOUTS: Record<string, ReactNode> = {
   spiral: dots(spiral),
 }
 
-/** Cross-sections, as cut through the bar. */
+/** Cross-sections, as cut through the bar, the stud (Surface Pattern) or the wall (Two-sided Grille). */
 const PROFILES: Record<string, ReactNode> = {
+  flat: <path d="M2 16h4l1.5-6h9L18 16h4v4H2z" />,
+  dome: <path d="M2 16h3a7 7 0 0 1 14 0h3v4H2z" />,
+  pyramid: <path d="M2 16h3l7-9 7 9h3v4H2z" />,
+  bowl: <path d="M2 7h3a7 7 0 0 0 14 0h3v11H2z" />,
+  tapered: <path d="M2 7h3l3 7h8l3-7h3v11H2z" />,
+  straight: <path d="M2 7h3v7h14V7h3v11H2z" />,
   round: <circle cx={12} cy={12} r={8.5} />,
   'round tube': <path fillRule="evenodd" d="M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 1 1 0-17zm0 4a4.5 4.5 0 1 0 0 9 4.5 4.5 0 1 0 0-9z" />,
   square: <rect x={4} y={4} width={16} height={16} />,
@@ -68,6 +80,7 @@ export const PICTURES: Record<string, Record<string, ReactNode>> = {
   morph_to: SHAPES,
   layout: LAYOUTS,
   profile: PROFILES,
+  design: DESIGNS,
 }
 
 /** One of the pictures above, drawn at the text's size. */

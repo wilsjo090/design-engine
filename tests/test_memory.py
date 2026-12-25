@@ -97,6 +97,23 @@ def test_parallel_slots_follow_the_memory_estimate(monkeypatch):
     assert ev._parallel_slots(64 * 2**30) == 1                          # never fewer than one
 
 
+def test_gpu_workers_are_planned_with_what_they_commit(monkeypatch):
+    """A worker's GPU memory counts against what the PC can give out, but not one that is running already."""
+    from types import SimpleNamespace
+    import engine.graph.core as core
+    gb = 2**30
+    ev = Evaluator(Graph(), workers=8, log=None)
+    monkeypatch.setattr(core, "memory_limit", lambda: 64 * gb)
+    monkeypatch.setattr(core, "memory_room", lambda: int(4.4 * gb))
+    monkeypatch.setattr(ev, "memory_in_use", lambda: 0)
+    need = int(0.7 * gb)
+    assert ev._parallel_slots(need) == 6 and ev._parallel_slots(need, gpu=True) == 3
+    for running, slots in ((2, 4), (5, 5), (8, 6)):
+        ev._pool = SimpleNamespace(gpu_contexts=running)
+        assert ev._parallel_slots(need, gpu=True) == slots
+    ev._pool = None
+
+
 def test_cache_size_is_remembered(tmp_path):
     from engine.cache import DiskCache
     disk = DiskCache(tmp_path, max_bytes=2**30)

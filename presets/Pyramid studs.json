@@ -1,0 +1,39 @@
+{
+  "kind": "design-engine/nodes",
+  "version": 1,
+  "doc": "Pointed square studs side by side. Connect your CAD bodies to the pattern's Body and your part to Texture's Body, pick the faces, then show Texture.",
+  "nodes": [
+    {
+      "id": "pattern",
+      "type": "pattern.surface",
+      "inputs": {
+        "faces": "",
+        "shape": "square",
+        "size": 5.0,
+        "layout": "grid",
+        "spacing": 5.0,
+        "profile": "pyramid",
+        "margin": 1.0
+      },
+      "links": {},
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "id": "textured",
+      "type": "implicit.texture",
+      "inputs": {
+        "height": 1.5
+      },
+      "links": {
+        "pattern": "pattern.out"
+      },
+      "pos": [
+        680,
+        0
+      ]
+    }
+  ]
+}

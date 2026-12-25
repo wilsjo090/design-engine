@@ -30,7 +30,9 @@ import {
 import { GUIDE_TYPES, Guides, PIPE, offsetStep, parseVec, vectorText } from './Guides'
 import { parsePoints, pointsText } from './pipeShape'
 import { BodyHint } from './BodyHint'
-import { CAD_ENV, CadBody, CadEdges, CadLookPanel, toggleCadEdges, useCadEnvironment, useLook, useLookGeometry } from './CadBody'
+import { CAD_ENV, CadBody, CadEdges, CadLookPanel, pushedBack, toggleCadEdges, useCadEnvironment, useLook, useLookGeometry } from './CadBody'
+import { ToolLabel } from './Icon'
+import { STAGE, VIEW } from '../look'
 import { CAP_COLOR, useBoxCut, useHideRanges, type CutBox } from './viewCut'
 import { edgesShown, useCadLook } from '../cadLook'
 import { cancelBoundsTree, scheduleBoundsTree } from '../bvhBuild'
@@ -51,8 +53,8 @@ const PICK_HOVER = '#ffd166'
 const GIZMO_MARGIN = 64       // the axis gizmo's centre from the view's bottom-right corner, px
 
 const KIND_STYLE: Record<string, { color: string; opacity: number }> = {
-  mesh: { color: '#c9ced6', opacity: 1 },
-  implicit: { color: '#86d6c9', opacity: 1 },
+  mesh: { color: VIEW.mesh, opacity: 1 },
+  implicit: { color: VIEW.implicit, opacity: 1 },
   cad: { color: '#e2b64a', opacity: 0.35 },
   variant: { color: '#b4bfd6', opacity: 1 },
 }
@@ -111,7 +113,36 @@ export function thicknessRange(paint: Paint): [number, number] {
   return [0, finite[Math.floor(finite.length * 0.95)] || paint.max]
 }
 
-function ViewObject({ view, wireframe, ghost, clip, paint, cmap, range, onHover, kind, node, box, patch, variant, hide }: {
+const NO_LINKS: string[] = []
+
+/** For each shown body, how many others in the same place are drawn over it: a part and what is made from it (its
+ *  Implicit Body, an optimized shape inside it) share much of their surface, and which of the two was in front changed
+ *  from pixel to pixel, stripes all over. What is made from another is in front of it (the part still shows through its
+ *  holes; the other way round it hid them), else the one shown last; one with colours over all, and the one whose faces are
+ *  being picked (`first`) before any. `links`: "from>to" for each wire of the graph. */
+function stackedBodies(visible: string[], views: Record<string, ViewMesh>, paints: Record<string, Paint>, links: string[], first?: string) {
+  const rank = (id: string) => (id === first ? 2 : paints[id] ? 1 : 0)
+  const shown = visible.filter((id) => views[id])
+  if (shown.length < 2) return {}
+  const uses = new Map<string, string[]>()
+  for (const l of links) { const [from, to] = l.split('>'); uses.set(to, [...(uses.get(to) ?? []), from]) }
+  const above = (id: string) => {   // the nodes it is made from
+    const seen = new Set<string>(), stack = [id]
+    while (stack.length) for (const x of uses.get(stack.pop()!) ?? []) if (!seen.has(x)) { seen.add(x); stack.push(x) }
+    return seen
+  }
+  const from = Object.fromEntries(shown.map((id) => [id, above(id)]))
+  const made = Object.fromEntries(shown.map((id) => [id, shown.filter((o) => from[id].has(o)).length]))   // (more than what it is made from)
+  shown.sort((a, b) => rank(a) - rank(b) || made[a] - made[b])
+  const sameBox = (a: ViewMesh, b: ViewMesh) => [0, 1, 2].every((k) => {
+    const room = 0.1 * Math.max(a.bounds[1][k] - a.bounds[0][k], b.bounds[1][k] - b.bounds[0][k], 1)
+    return Math.abs(a.bounds[0][k] - b.bounds[0][k]) < room && Math.abs(a.bounds[1][k] - b.bounds[1][k]) < room
+  })
+  const shared = (a: string, b: string) => from[a].has(b) || from[b].has(a) || sameBox(views[a], views[b])
+  return Object.fromEntries(shown.map((id, i) => [id, shown.slice(i + 1).filter((o) => shared(id, o)).length])) as Record<string, number>
+}
+
+function ViewObject({ view, wireframe, ghost, clip, paint, cmap, range, onHover, kind, node, box, patch, variant, hide, behind = 0 }: {
   view: ViewMesh; wireframe: boolean; ghost?: boolean; clip: THREE.Plane[]; paint?: Paint; cmap: ColorMap
   range: [number, number] | null; onHover?: (h: HoverValue | null) => void; kind?: string; node?: string
   /** cut at this box (a detail in it, or this is the detail) */
@@ -122,6 +153,8 @@ function ViewObject({ view, wireframe, ghost, clip, paint, cmap, range, onHover,
   variant?: number
   /** list items drawn by their pieces instead (store.pieces): not drawn here */
   hide?: number[]
+  /** how many bodies in the same place are drawn over it (`stackedBodies`) */
+  behind?: number
 }) {
   const cut = useBoxCut(box)
   const fieldNormals = useFieldNormals((s) => s.on)
@@ -176,7 +209,7 @@ function ViewObject({ view, wireframe, ghost, clip, paint, cmap, range, onHover,
         <meshStandardMaterial key={colors ? 'painted' : 'plain'} color={colors ? '#ffffff' : style.color}
           vertexColors={!!colors} metalness={colors ? 0.05 : 0.3} roughness={colors ? 0.7 : 0.42}
           wireframe={wireframe} transparent={transparent} opacity={opacity} depthWrite={!transparent}
-          side={sectioned ? THREE.FrontSide : THREE.DoubleSide} clippingPlanes={clip} {...cut} />
+          side={sectioned ? THREE.FrontSide : THREE.DoubleSide} clippingPlanes={clip} {...pushedBack(behind)} {...cut} />
       </mesh>
       {sectioned && !wireframe && (
         // the inside seen through the cut: back faces in one flat colour read as a solid cut face
@@ -435,6 +468,33 @@ function unionBox(views: ViewMesh[]) {
 }
 
 /** Frames the camera on the visible meshes (and field slices) when asked, or when content first appears. */
+/** The 3D view fills the window and the graph lies over its lower part: draw the scene's middle above it. */
+function StageOffset() {
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera
+  const size = useThree((s) => s.size)
+  const invalidate = useThree((s) => s.invalidate)
+  // of the window's height under the graph (at least 236 px, as in the stylesheet); none while it is hidden or
+  // fills the window
+  const share = () => {
+    const mode = document.documentElement.dataset.sheet
+    return mode === 'closed' ? 0 : mode === 'full' ? -1 : Math.max(236 / window.innerHeight, parseFloat(document.documentElement.style.getPropertyValue('--sheet') || '30') / 100)
+  }
+  const [open, setOpen] = useState(share)
+  useEffect(() => {
+    const on = () => setOpen(share())
+    window.addEventListener('sheet', on)
+    window.addEventListener('resize', on)
+    return () => { window.removeEventListener('sheet', on); window.removeEventListener('resize', on) }
+  }, [])
+  useEffect(() => {
+    camera.zoom = open < 0 ? 1 : 0.92 - 0.85 * open
+    camera.setViewOffset(size.width, size.height, 0, size.height * 0.4 * Math.max(0, open), size.width, size.height)
+    camera.updateProjectionMatrix()
+    invalidate()
+  }, [camera, size, open, invalidate])
+  return null
+}
+
 function CameraFit({ views, extra, onBounds }: {
   views: ViewMesh[]; extra: THREE.Box3[]; onBounds: (b: THREE.Box3) => void
 }) {
@@ -780,10 +840,13 @@ function ClippingOn() {
 }
 
 // --- section view ---------------------------------------------------------------------------
+/** 1234567 -> "1.2M", 45678 -> "46k", 1234 -> "1.2k" */
+const fmtCount = (n: number) => (n >= 999500 ? `${(n / 1e6).toFixed(1)}M` : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`)
+
 interface Section { on: boolean; axis: Axis; flip: boolean; position: number | null }
 
-function SectionPanel({ section, setSection, lo, hi }: {
-  section: Section; setSection: (s: Section) => void; lo: number; hi: number
+function SectionPanel({ section, setSection, lo, hi, onClose }: {
+  section: Section; setSection: (s: Section) => void; lo: number; hi: number; onClose: () => void
 }) {
   const position = section.position ?? (lo + hi) / 2
   return (
@@ -797,6 +860,7 @@ function SectionPanel({ section, setSection, lo, hi }: {
           ))}
         </div>
         <button className="small-btn" title="Show the other side" onClick={() => setSection({ ...section, flip: !section.flip })}>⇄ Flip</button>
+        <button className="small-btn" onClick={onClose} title="Close the section">×</button>
       </div>
       <div className="slice-row">
         <span className="slice-label">{section.axis} =</span>
@@ -1948,6 +2012,8 @@ export function Viewport() {
 
   // --- face picking (a Face Mask node's Pick button) ---
   const picking = useStore((s) => s.picking)
+  const links = useStore(useShallow((s) => (s.visible.length > 1 ? s.edges.map((e) => `${e.source}>${e.target}`) : NO_LINKS)))
+  const stacked = useMemo(() => stackedBodies(visible, viewsMap, paints, links, picking?.source), [visible, viewsMap, paints, links, picking?.source])
   const setPicking = useStore((s) => s.setPicking)
   const setInput = useStore((s) => s.setInput)
   const saveSelection = useStore((s) => s.saveSelection)
@@ -2407,9 +2473,9 @@ export function Viewport() {
       <Canvas camera={{ position: [150, -180, 130], fov: 35, near: 0.1, far: 20000 }} dpr={[1, 2]}
         gl={{ antialias: true }} frameloop="demand">
         <ClippingOn />
-        <color attach="background" args={['#24262b']} />
-        <hemisphereLight args={['#f4f6fa', '#3a3d44', 1.2]} />
-        <directionalLight position={[2, -3, 4]} intensity={1.8} />
+        {!STAGE && <color attach="background" args={['#24262b']} />}
+        <hemisphereLight args={['#f4f6fa', VIEW.ground, VIEW.ambient]} />
+        <directionalLight position={[2, -3, 4]} intensity={VIEW.sun} />
         <directionalLight position={[-3, 2, -1]} intensity={0.6} />
         {visible.map((id) => viewsMap[id] && (picking?.source === id
           ? <PickableView key={id} node={id} view={viewsMap[id]} faces={faceData} chosen={chosen} onPick={onPick} onPaint={onPaint}
@@ -2417,10 +2483,11 @@ export function Viewport() {
           : viewsMap[id].kind === 'cad' && !paints[id]
             // CAD bodies: crisp face borders and edges, in the toolbar's Edges ▾ style (CadBody.tsx)
             ? <CadBody key={`cad-${id}`} view={viewsMap[id]} node={id} wireframe={wireframe}
-                ghost={!!picking || !!liveFrames[id] || !!groundMap[id]} clip={clip} box={detailCuts[id]?.outside} hide={hiddenItems[id]} />
+                ghost={!!picking || !!liveFrames[id] || !!groundMap[id]} clip={clip} box={detailCuts[id]?.outside} hide={hiddenItems[id]}
+                behind={stacked[id]} />
             : <ViewObject key={id} view={viewsMap[id]} wireframe={wireframe} ghost={!!picking || !!liveFrames[id] || !!groundMap[id]} clip={clip}
                 paint={paints[id]} cmap={cmap} range={paints[id] && paints[id].source !== 'field' ? ownRanges[id] : fieldRange}
-                onHover={setHover} node={id} box={detailCuts[id]?.outside} hide={hiddenItems[id]} />))}
+                onHover={setHover} node={id} box={detailCuts[id]?.outside} hide={hiddenItems[id]} behind={stacked[id]} />))}
         {shownPieces.map(({ id, item, mesh }) => picking?.source !== id && ((viewsMap[id]?.kind ?? mesh.kind) === 'cad'
           ? <CadBody key={`piece-${id}-${item}-${mesh.version}`} view={mesh} wireframe={wireframe}
               ghost={!!picking || !!liveFrames[id] || !!groundMap[id]} clip={clip} box={detailCuts[id]?.outside} patch />
@@ -2460,6 +2527,7 @@ export function Viewport() {
           <SectionGizmo axis={section.axis} position={cutAt} box={bounds} onMove={(p) => setSection({ ...section, position: p })} />
         )}
         <CameraTurn />
+        {STAGE && <StageOffset />}
         {Object.entries(slices).map(([id, s]) => <SliceObject key={id} node={id} slice={s} cmap={cmap} onHover={setHover} />)}
         <MenuProbe probe={probe} clip={clip} />
         {menu?.highlight && viewsMap[menu.highlight.view]?.version === menu.highlight.version && (
@@ -2471,7 +2539,7 @@ export function Viewport() {
             box={detailCuts[menu.highlight.view].inside} />
         )}
         <Grid position={[center.x, center.y, floorZ]} rotation={[Math.PI / 2, 0, 0]}
-          cellSize={cell / 5} sectionSize={cell} cellColor="#34373d" sectionColor="#454951"
+          cellSize={cell / 5} sectionSize={cell} cellColor={VIEW.cell} sectionColor={VIEW.section}
           cellThickness={0.6} sectionThickness={1} fadeDistance={span * 6} fadeStrength={1.5} infiniteGrid />
         <OrbitControls makeDefault enableDamping dampingFactor={0.12} />
         <CameraFit views={views} extra={extraBoxes} onBounds={setBounds} />
@@ -2480,150 +2548,160 @@ export function Viewport() {
         </GizmoHelper>
       </Canvas>
 
-      <div className="viewport-overlay">
-        {visible.length === 0 && <div className="viewport-hint">Click ○ on a node to show it here</div>}
-        {visible.map((id) => (
-          <div className="legend-row" key={id}>
-            <span className="legend-swatch" style={{
-              background: paints[id] ? gradientCss(paintMap(paints[id], cmap)) : slices[id] ? gradientCss(cmap)
-                : viewsMap[id]?.kind === 'cad' ? cadLook.color : KIND_STYLE[viewsMap[id]?.kind ?? 'mesh']?.color }} />
-            <span className="legend-name">{id}</span>
-            <span className="legend-info" title={voxelNote(viewsMap[id])}>
-              {states[id] === 'running' ? 'updating…'
-                : viewsMap[id] ? (viewsMap[id].level && !viewsMap[id].exact ? `${QUALITY_LABEL[viewsMap[id].level!]} · ` : '') +
-                  (viewsMap[id].voxel && !viewsMap[id].exact ? `voxel ${fmtVoxel(viewsMap[id].voxel!)} · ` : '') +
-                  `${(viewsMap[id].faces / 1000).toFixed(viewsMap[id].faces < 10000 ? 1 : 0)}k tris` +
-                  (shownDetails[id] ? ` · on screen ${fmtVoxel(shownDetails[id].voxel)}` : '') +
-                  (paints[id] ? ` · coloured by ${paints[id].label}${paints[id].unit ? ` (${paints[id].unit})` : ''}` : '')
-                : slices[id] ? `field slice, ${slices[id].axis} = ${slices[id].position.toFixed(1)}`
-                : states[id] === 'error' ? 'error'
-                : guideIds.split(' ').includes(id) ? 'shape (select its node to drag it)' : '…'}
-            </span>
-          </div>
-        ))}
-        <VariantsList variants={variants} />
-        <ViewTimingOverlay />
-      </div>
-      <div className="viewport-bottom">
-        {aim && !picking && (
-          <div className="gizmo-hint">
-            {aim.torque
-              ? <>Drag the yellow arrowhead to set the axis <b>{aim.id}</b> turns about (right-hand rule: thumb along
-                the arrow, fingers show the turn)</>
-              : <>Drag the yellow arrowhead to aim the force of <b>{aim.id}</b>, the ball at its tail to move where it
-                acts (in the view's plane)</>}
-            {' '}· snaps to the axes and 45° · Esc cancels
+      {/* What lies over the 3D view, laid out as one so nothing covers anything else: a banner on a row of its
+          own, under it what is shown (left) beside the tools and their panels (right), and at the bottom the
+          field's panel and the messages; one below the other in a narrow view (styles.css, .viewport-hud). */}
+      <div className="viewport-hud">
+        {picking && !wizardPicking && (
+          <div className="pick-banner">
+            <span>{leaveOut ? 'Faces to leave out' : 'Picking faces'} for <b className={leaveOut ? 'left-out' : ''}>{picking.node}</b></span>
+            {faceError ? <span className="warn">{faceError}</span>
+              : !pickView || !faceData || faceData.ids.length !== pickView.faces
+                ? <span className="muted">loading {picking.source}…</span>
+              : <span className="muted">
+                {leaveOut ? 'the effect goes on every face except the red ones · ' : ''}
+                click a CAD face to add/remove it · Ctrl+drag: paint over faces ·
+                Shift+click: every face joined to it tangentially · {chosen.size} {chosen.size === 1 ? 'face' : 'faces'} {leaveOut ? 'left out' : 'chosen'}
+                {faceData && !faceData.same ? ' · different bodies: faces are saved as body:face' : ''}</span>}
+            <button disabled={!chosen.size} onClick={() => writeFaces(new Set())} title="Remove every chosen face">Clear</button>
+            <button onClick={() => setPicking(null)} title="Esc">Done</button>
           </div>
         )}
-        <ViewportToast />
-      </div>
-      {picking && !wizardPicking && (
-        <div className="pick-banner">
-          <span>{leaveOut ? 'Faces to leave out' : 'Picking faces'} for <b className={leaveOut ? 'left-out' : ''}>{picking.node}</b></span>
-          {faceError ? <span className="warn">{faceError}</span>
-            : !pickView || !faceData || faceData.ids.length !== pickView.faces
-              ? <span className="muted">loading {picking.source}…</span>
-            : <span className="muted">
-              {leaveOut ? 'the effect goes on every face except the red ones · ' : ''}
-              click a CAD face to add/remove it · Ctrl+drag: paint over faces ·
-              Shift+click: every face joined to it tangentially · {chosen.size} {chosen.size === 1 ? 'face' : 'faces'} {leaveOut ? 'left out' : 'chosen'}
-              {faceData && !faceData.same ? ' · different bodies: faces are saved as body:face' : ''}</span>}
-          <button disabled={!chosen.size} onClick={() => writeFaces(new Set())} title="Remove every chosen face">Clear</button>
-          <button onClick={() => setPicking(null)} title="Esc">Done</button>
-        </div>
-      )}
-      {faceSel && !picking && !placing && (
-        <div className="pick-banner">
-          <span><b>{faceSel.faces.length}</b> {faceSel.faces.length === 1 ? 'face' : 'faces'} chosen on <b>{faceSel.source}</b></span>
-          <span className="muted">right-click one of them for actions on all · Ctrl+click adds or removes a face · Esc clears</span>
-          <button onClick={() => useStore.getState().setFaceSel(null)} title="Esc">Clear</button>
-        </div>
-      )}
-      {placing && (
-        <div className="pick-banner">
-          <span>Placing <b>{placing.node}</b>{placingBar ? (placing.port === 'start' ? ': its start' : ': its end')
-            : placingPipe ? (placing.count ? `: ${placing.count} ${placing.count === 1 ? 'point' : 'points'}, click for the next`
-              : ': click for its first point') : ''}</span>
-          <span className="muted">
-            {views.length
-              ? `click on a shown body: the point goes in the middle of the wall under the click · drag to turn the view${
-                placingPipe ? ' · Backspace takes the last point back · Done or Esc when the path is complete' : ''}`
-              : 'show a body to click on (its ○ eye on a node)'}
-          </span>
-          <button onClick={() => setPlacing(null)} title="Esc">Done</button>
-        </div>
-      )}
-      <div className="viewport-side">
-        <div className="viewport-tools">
-          <button onClick={requestFit} title="Fit view (F)">Fit</button>
-          <button className={wireframe ? 'on' : ''} onClick={() => setWireframe((w) => !w)} title="Wireframe">Wire</button>
-          {cadShown.length > 0 && (
-            <span className="split-btn">
-              <button className={edgesShown(cadLook) ? 'on' : ''} onClick={toggleCadEdges}
-                title="Edges of the CAD faces on CAD bodies (E)">Edges</button>
-              <button className={lookOpen ? 'on' : ''} onClick={() => setLookOpen((o) => !o)}
-                title="How CAD bodies are drawn: shaded, see-through, lines or wire; tangent edges; colours">▾</button>
+        {faceSel && !picking && !placing && (
+          <div className="pick-banner">
+            <span><b>{faceSel.faces.length}</b> {faceSel.faces.length === 1 ? 'face' : 'faces'} chosen on <b>{faceSel.source}</b></span>
+            <span className="muted">right-click one of them for actions on all · Ctrl+click adds or removes a face · Esc clears</span>
+            <button onClick={() => useStore.getState().setFaceSel(null)} title="Esc">Clear</button>
+          </div>
+        )}
+        {placing && (
+          <div className="pick-banner">
+            <span>Placing <b>{placing.node}</b>{placingBar ? (placing.port === 'start' ? ': its start' : ': its end')
+              : placingPipe ? (placing.count ? `: ${placing.count} ${placing.count === 1 ? 'point' : 'points'}, click for the next`
+                : ': click for its first point') : ''}</span>
+            <span className="muted">
+              {views.length
+                ? `click on a shown body: the point goes in the middle of the wall under the click · drag to turn the view${
+                  placingPipe ? ' · Backspace takes the last point back · Done or Esc when the path is complete' : ''}`
+                : 'show a body to click on (its ○ eye on a node)'}
             </span>
-          )}
-          <button className={section.on ? 'on' : ''} onClick={() => setSection({ ...section, on: !section.on })}
-            title="Cut the view open with a plane to look inside (drag the orange ball to move the cut)">Section</button>
-          <button onClick={addVariant} disabled={!views.length}
-            title="Keep a copy of what is shown, to compare with your next changes (shown to the left)">Keep variant</button>
-          <button className={checking ? 'on' : ''} title="Print check: size, weight, loose parts, cavities, wall thickness"
-            onClick={() => { if (checking) clearPaints('thickness'); setChecking((c) => !c) }}>Check</button>
-          {anyMarkers && (
-            <button className={showMarkers ? 'on' : ''} onClick={() => setShowMarkers(!showMarkers)}
-              title="Show the supports (green) and loads (red arrows) of the Fixed Faces and Load nodes">Loads</button>
-          )}
-          {frames.length > 0 && (
-            <button className={showFrames ? 'on' : ''} onClick={() => setShowFrames(!showFrames)}
-              title="Show the bars of the Frame Optimization nodes, coloured by size (hover one for its force); hide a frame's body to see them">Bars</button>
-          )}
-          <button className={measure ? 'on' : ''} onClick={() => setMeasure((m) => (m ? null : []))}
-            title="Measure (M): click two points for their distance; each point shows the CAD face, the wall thickness and the member's cross-section under it">Measure</button>
-          {(hasSettings || showSettings) && (
-            <button className={showSettings ? 'on' : ''} onClick={() => setShowSettings(!showSettings)}
-              title="The recipe's Number nodes (and group settings) as sliders">Sliders</button>
-          )}
-          <button className={textureOpen ? 'on' : ''}
-            onClick={() => (textureOpen ? closeTextureWizard() : openTextureWizard())}
-            title={'Texture wizard: click the faces, choose the texture and its settings (shown on the part), where it fades, ' +
-              'then smoothing or a shell'}>Texture</button>
-          <button className={latticeOpen ? 'on' : ''}
-            onClick={() => (latticeOpen ? closeLatticeWizard() : openLatticeWizard())}
-            title={'Lattice wizard: fill a part with a lattice (seen in a section, with what it weighs), keep it solid where it ' +
-              'is bolted, grade it, check and export'}>Lattice</button>
-          <button className={wizardOpen ? 'on' : ''} onClick={() => {
-            if (!wizardOpen) closeOtherWizards('analysis')
-            useWizard.setState({ open: !wizardOpen })
-          }}
-            title={'Wizard for topology optimization, frame optimization or static analysis: pick the part, click the held and ' +
-              'the loaded faces, set a few numbers, run'}>Analyse</button>
+            <button onClick={() => setPlacing(null)} title="Esc">Done</button>
+          </div>
+        )}
+        <div className="hud-main">
+          <div className="viewport-overlay">
+            {visible.length === 0 && <div className="viewport-hint">{STAGE ? 'Nothing is shown: click the eye on a card' : 'Click ○ on a node to show it here'}</div>}
+            {visible.map((id) => (
+              <div className="legend-row" key={id}>
+                <span className="legend-swatch" style={{
+                  background: paints[id] ? gradientCss(paintMap(paints[id], cmap)) : slices[id] ? gradientCss(cmap)
+                    : viewsMap[id]?.kind === 'cad' ? cadLook.color : KIND_STYLE[viewsMap[id]?.kind ?? 'mesh']?.color }} />
+                <span className="legend-name">{id}</span>
+                <span className="legend-info" title={voxelNote(viewsMap[id])}>
+                  {states[id] === 'running' ? 'updating…'
+                    : viewsMap[id] ? (viewsMap[id].level && !viewsMap[id].exact ? `${QUALITY_LABEL[viewsMap[id].level!]} · ` : '') +
+                      (viewsMap[id].voxel && !viewsMap[id].exact ? `voxel ${fmtVoxel(viewsMap[id].voxel!)} · ` : '') +
+                      `${fmtCount(viewsMap[id].faces)} tris` +
+                      (shownDetails[id] ? ` · on screen ${fmtVoxel(shownDetails[id].voxel)}` : '') +
+                      (paints[id] ? ` · coloured by ${paints[id].label}${paints[id].unit ? ` (${paints[id].unit})` : ''}` : '')
+                    : slices[id] ? `field slice, ${slices[id].axis} = ${slices[id].position.toFixed(1)}`
+                    : states[id] === 'error' ? 'error'
+                    : guideIds.split(' ').includes(id) ? 'shape (select its node to drag it)' : '…'}
+                </span>
+              </div>
+            ))}
+            <VariantsList variants={variants} />
+            <ViewTimingOverlay />
+          </div>
+          <div className="viewport-side">
+            <div className="viewport-tools">
+              <button onClick={requestFit} title="Fit view (F)" data-tool="fit"><ToolLabel icon="fit" text="Fit" /></button>
+              <button className={wireframe ? 'on' : ''} onClick={() => setWireframe((w) => !w)} title="Wireframe" data-tool="wire"><ToolLabel icon="wire" text="Wire" /></button>
+              {cadShown.length > 0 && (
+                <span className="split-btn">
+                  <button className={edgesShown(cadLook) ? 'on' : ''} onClick={toggleCadEdges}
+                    title="Edges of the CAD faces on CAD bodies (E)" data-tool="edges"><ToolLabel icon="edges" text="Edges" /></button>
+                  <button className={lookOpen ? 'on' : ''} onClick={() => setLookOpen((o) => !o)}
+                    title="How CAD bodies are drawn: shaded, see-through, lines or wire; tangent edges; colours">▾</button>
+                </span>
+              )}
+              <button className={section.on ? 'on' : ''} onClick={() => setSection({ ...section, on: !section.on })}
+                title="Cut the view open with a plane to look inside (drag the orange ball to move the cut)" data-tool="section"><ToolLabel icon="section" text="Section" /></button>
+              <button onClick={addVariant} disabled={!views.length}
+                title="Keep a copy of what is shown, to compare with your next changes (shown to the left)" data-tool="keep"><ToolLabel icon="keep" text="Keep variant" /></button>
+              <button className={checking ? 'on' : ''} title="Print check: size, weight, loose parts, cavities, wall thickness"
+                onClick={() => { if (checking) clearPaints('thickness'); setChecking((c) => !c) }} data-tool="check"><ToolLabel icon="check" text="Check" /></button>
+              {anyMarkers && (
+                <button className={showMarkers ? 'on' : ''} onClick={() => setShowMarkers(!showMarkers)}
+                  title="Show the supports (green) and loads (red arrows) of the Fixed Faces and Load nodes" data-tool="loads"><ToolLabel icon="loads" text="Loads" /></button>
+              )}
+              {frames.length > 0 && (
+                <button className={showFrames ? 'on' : ''} onClick={() => setShowFrames(!showFrames)}
+                  title="Show the bars of the Frame Optimization nodes, coloured by size (hover one for its force); hide a frame's body to see them" data-tool="bars"><ToolLabel icon="bars" text="Bars" /></button>
+              )}
+              <button className={measure ? 'on' : ''} onClick={() => setMeasure((m) => (m ? null : []))}
+                title="Measure (M): click two points for their distance; each point shows the CAD face, the wall thickness and the member's cross-section under it" data-tool="measure"><ToolLabel icon="measure" text="Measure" /></button>
+              {hasSettings && (
+                <button className={showSettings ? 'on' : ''} onClick={() => setShowSettings(!showSettings)}
+                  title="The recipe's Number nodes (and group settings) as sliders" data-tool="sliders"><ToolLabel icon="sliders" text="Sliders" /></button>
+              )}
+              <button className={textureOpen ? 'on' : ''}
+                onClick={() => (textureOpen ? closeTextureWizard() : openTextureWizard())}
+                title={'Texture wizard: click the faces, choose the texture and its settings (shown on the part), where it fades, ' +
+                  'then smoothing or a shell'} data-tool="texture"><ToolLabel icon="texture" text="Texture" /></button>
+              <button className={latticeOpen ? 'on' : ''}
+                onClick={() => (latticeOpen ? closeLatticeWizard() : openLatticeWizard())}
+                title={'Lattice wizard: fill a part with a lattice (seen in a section, with what it weighs), keep it solid where it ' +
+                  'is bolted, grade it, check and export'} data-tool="lattice"><ToolLabel icon="lattice" text="Lattice" /></button>
+              <button className={wizardOpen ? 'on' : ''} onClick={() => {
+                if (!wizardOpen) closeOtherWizards('analysis')
+                useWizard.setState({ open: !wizardOpen })
+              }}
+                title={'Wizard for topology optimization, frame optimization or static analysis: pick the part, click the held and ' +
+                  'the loaded faces, set a few numbers, run'} data-tool="analyse"><ToolLabel icon="analyse" text="Analyse" /></button>
+            </div>
+            <div className="tool-panels">
+              <TextureWizard />
+              <LatticeWizard />
+              <AnalysisWizard />
+              {!picking && results.map((id) => (
+                <ResultPanel key={id} node={id} paint={paints[id]} hover={hover?.node === id ? hover : null} />
+              ))}
+              {showFrames && frames.length > 0 && !picking && (
+                <FramePanel frames={frames} hover={barHover} history={liveHistory} replay={replay}
+                  onReplay={(node, at) => setReplay(at === null ? null : { node, at, run: liveHistory[node].run })} />
+              )}
+              {grounds.length > 0 && !picking && <GroundPanel grounds={grounds} hover={groundHover} sectioned={section.on} />}
+              {showMarkers && anyMarkers && cases.list.length > 0 && !picking && (
+                <CasePanel cases={cases.list} others={loadsInEveryCase} onHover={setHoverCase} />
+              )}
+              {lookOpen && cadShown.length > 0 && <CadLookPanel shown={cadShown} onClose={() => setLookOpen(false)} />}
+              {section.on && <SectionPanel section={section} setSection={setSection} lo={lo} hi={hi}
+                onClose={() => setSection({ ...section, on: false })} />}
+              {measure && <MeasurePanel points={measure} onClose={() => setMeasure(null)} />}
+              {hasSettings && showSettings && <SettingsPanel onClose={() => setShowSettings(false)} />}
+              {checking && <CheckPanel candidates={checkCandidates} initial={typeof checking === 'string' ? checking : undefined}
+                onClose={() => { clearPaints('thickness'); setChecking(false) }} />}
+            </div>
+          </div>
         </div>
-        <div className="tool-panels">
-          <TextureWizard />
-          <LatticeWizard />
-          <AnalysisWizard />
-          {!picking && results.map((id) => (
-            <ResultPanel key={id} node={id} paint={paints[id]} hover={hover?.node === id ? hover : null} />
-          ))}
-          {showFrames && frames.length > 0 && !picking && (
-            <FramePanel frames={frames} hover={barHover} history={liveHistory} replay={replay}
-              onReplay={(node, at) => setReplay(at === null ? null : { node, at, run: liveHistory[node].run })} />
-          )}
-          {grounds.length > 0 && !picking && <GroundPanel grounds={grounds} hover={groundHover} sectioned={section.on} />}
-          {showMarkers && anyMarkers && cases.list.length > 0 && !picking && (
-            <CasePanel cases={cases.list} others={loadsInEveryCase} onHover={setHoverCase} />
-          )}
-          {lookOpen && cadShown.length > 0 && <CadLookPanel shown={cadShown} onClose={() => setLookOpen(false)} />}
-          {section.on && <SectionPanel section={section} setSection={setSection} lo={lo} hi={hi} />}
-          {measure && <MeasurePanel points={measure} onClose={() => setMeasure(null)} />}
-          {showSettings && <SettingsPanel onClose={() => setShowSettings(false)} />}
-          {checking && <CheckPanel candidates={checkCandidates} initial={typeof checking === 'string' ? checking : undefined}
-            onClose={() => { clearPaints('thickness'); setChecking(false) }} />}
+        <div className="hud-foot">
+          <SlicePanel hover={hover} />
+          <div className="viewport-bottom">
+            {aim && !picking && (
+              <div className="gizmo-hint">
+                {aim.torque
+                  ? <>Drag the yellow arrowhead to set the axis <b>{aim.id}</b> turns about (right-hand rule: thumb along
+                    the arrow, fingers show the turn)</>
+                  : <>Drag the yellow arrowhead to aim the force of <b>{aim.id}</b>, the ball at its tail to move where it
+                    acts (in the view's plane)</>}
+                {' '}· snaps to the axes and 45° · Esc cancels
+              </div>
+            )}
+            <ViewportToast />
+          </div>
         </div>
       </div>
-      <SlicePanel hover={hover} />
       {menu && <ViewportMenu x={menu.x} y={menu.y} entries={menu.entries} onClose={() => setMenu(null)} />}
       {quickEdit && <QuickEdit key={`${quickEdit.node}@${quickEdit.x},${quickEdit.y}`} state={quickEdit}
         onClose={() => setQuickEdit(null)} />}

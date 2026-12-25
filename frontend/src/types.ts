@@ -461,9 +461,10 @@ export interface MenuItem {
 /** A small graph change made from the 3D view: one undo step, one preview run. Nodes are named by
  *  id, or by the `key` of a node the same edit adds. */
 export interface GraphEdit {
-  /** new nodes, placed next to `near`: one column to its right ('right', the default) or in its row
-   *  after it ('after': the next node of a supports-and-loads chain), never on top of another node */
-  add?: { key: string; type: string; inputs?: Record<string, unknown>; near?: string; place?: 'right' | 'after' }[]
+  /** new nodes, placed next to `near`: one column to its right ('right', the default; `skip` leaves that many
+   *  columns free), in its row after it or else under it ('after': the next node of a supports-and-loads chain)
+   *  or under it ('below'), never on top of another node (cardLayout.ts) */
+  add?: { key: string; type: string; inputs?: Record<string, unknown>; near?: string; place?: 'right' | 'after' | 'below'; skip?: number }[]
   /** typed-in values */
   inputs?: { node: string; port: string; value: unknown }[]
   /** links (from.port -> to.input); each replaces whatever was linked into to.input */
